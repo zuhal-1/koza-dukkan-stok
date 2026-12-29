@@ -1352,6 +1352,166 @@ def product_purchase_history(sb, product):
                            key="product_purchase_download_" + sku + "_" + iid)
 
 
+def profit_decimal(value, label, max_value="999999999.99", places=2):
+    raw = text(value).replace(",", ".")
+    try:
+        number = Decimal(raw)
+        if not number.is_finite() or number < 0 or number > Decimal(max_value) or number != number.quantize(Decimal(1).scaleb(-places)):
+            raise ValueError
+        return number
+    except (InvalidOperation, ValueError):
+        raise ValueError(label + " için geçerli, negatif olmayan bir değer girin. Gider yoksa 0 yazın.")
+
+
+def profit_calculate(cost, price, qty, commission_rate, commission_amount, shipping, packaging, other, target_margin=None):
+    """Gross cash contribution estimate; no accounting/tax assumptions."""
+    if qty <= 0 or price <= 0 or cost < 0:
+        raise ValueError("Satış fiyatı ve adet pozitif, alış maliyeti negatif olmayan değerler olmalı.")
+    turnover = (price * qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    product_cost = (cost * qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if commission_rate is not None:
+        commission = (turnover * commission_rate / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    else:
+        commission = commission_amount
+    fixed = shipping + packaging + other
+    costs = product_cost + commission + fixed
+    remaining = turnover - costs
+    margin = remaining / turnover * 100
+    break_even = target_price = None
+    if commission_rate is not None and commission_rate < 100:
+        multiplier = Decimal(1) - commission_rate / 100
+        # Round upward so a displayed minimum never understates the estimate.
+        # Cent-rounding of commission and product cost is checked on the result.
+        from decimal import ROUND_CEILING
+        def minimum_price(required_margin):
+            factor = multiplier - required_margin / 100
+            if factor <= 0:
+                return None
+            candidate = max(Decimal("0.01"), ((product_cost + fixed) / (qty * factor)).quantize(Decimal("0.01"), rounding=ROUND_CEILING))
+            if candidate > Decimal("9999999999.99"):
+                return None
+            # Re-check the actual rounded commission to avoid an under-target cent.
+            # Each step increases sale value; round difference is at most one cent.
+            for _ in range(10000):
+                revenue = candidate * qty
+                fee = (revenue * commission_rate / 100).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+                if (revenue - product_cost - fixed - fee) * 100 >= required_margin * revenue:
+                    return candidate
+                candidate += Decimal("0.01")
+            return None
+        break_even = minimum_price(Decimal(0))
+        if target_margin is not None:
+            target_price = minimum_price(target_margin)
+    return {"turnover":turnover,"product_cost":product_cost,"commission":commission,"shipping":shipping,
+            "packaging":packaging,"other":other,"costs":costs,"remaining":remaining,"margin":margin,
+            "break_even":break_even,"target_price":target_price}
+
+
+def profit_page(rows):
+    st.subheader("Kâr Hesaplama")
+    st.caption("KDV dahil tutarlarla tahmini satış sonucu. Hesaplama kayıtsızdır; ürün fiyatı, stok ve pazaryerleri değişmez.")
+    query = st.text_input("Ürün adı, barkod veya SKU ara", key="profit_search")
+    item = pick_product(find_products(rows, query), "profit_product")
+    if not item:
+        return
+    st.write(item["name"])
+    sku = item["sku"]
+    cost = item.get("cost")
+    if cost is None:
+        st.warning("Bu ürünün alış maliyeti tanımlı değil. Ürün Yönetimi bölümünden düzelt.")
+        return
+    cost = purchase_decimal(cost)
+    a,b = st.columns(2)
+    a.metric("Alış maliyeti (KDV dahil)",purchase_money(cost,3))
+    b.metric("Merkez stok",int(item.get("stock") or 0))
+    if cost == 0:
+        st.warning("Ürün alış maliyeti 0 TL. Sonuç yalnızca bu maliyet gerçekten doğruysa anlamlıdır.")
+        if not st.checkbox("0 TL alış maliyetini doğruluyorum.",key="profit_zero_"+sku):
+            return
+    channel = st.selectbox("Pazaryeri / mağaza", list(CHANNELS), format_func=lambda k:CHANNELS[k], key="profit_channel")
+    price_key = "profit_" + sku + "_" + channel
+    saved_price = item.get(channel)
+    st.caption("Satış fiyatı varsa ürün kartından gelir; burada değiştirdiğinde sadece hesaplama değişir.")
+    a,b = st.columns(2)
+    price_text = a.text_input("Birim satış fiyatı (KDV dahil TL)", value=format_number(saved_price,2), key=price_key+"_sale")
+    qty = b.number_input("Sipariş adedi", min_value=1, max_value=100000, value=1, step=1, key=price_key+"_qty")
+    commission_mode = st.radio("Komisyon bilgisi",["Oran (%)","Tutar (TL)"],horizontal=True,key=price_key+"_commission_mode")
+    if commission_mode == "Oran (%)":
+        rate_text=st.text_input("Toplam komisyon kesintisi (%)",placeholder="Örnek: 18",key=price_key+"_rate")
+        st.caption("Satış fiyatı üzerinden hesaplanır. Oran KDV hariç ise aşağıdaki seçimi yap.")
+        commission_vat_included=st.radio("Komisyon oranı",["KDV dahil","KDV hariç"],horizontal=True,key=price_key+"_commission_vat_mode")
+        if commission_vat_included=="KDV hariç":
+            fee_vat_text=st.text_input("Komisyona eklenen KDV oranı (%)",placeholder="Oranı faturadan gir",key=price_key+"_fee_vat")
+        else:
+            fee_vat_text="0"
+        commission_text="0"
+    else:
+        commission_text=st.text_input("Sipariş için toplam komisyon (KDV dahil TL)",placeholder="Örnek: 40",key=price_key+"_commission_gross")
+        rate_text=fee_vat_text="0"
+    st.markdown("#### Sipariş giderleri")
+    a,b,c=st.columns(3)
+    shipping_text=a.text_input("Kargo (KDV dahil TL)",placeholder="0",key=price_key+"_shipping")
+    packaging_text=b.text_input("Paketleme (KDV dahil TL)",placeholder="0",key=price_key+"_packaging")
+    other_text=c.text_input("Diğer kesintiler (KDV dahil TL)",placeholder="0",key=price_key+"_other")
+    st.caption("Giderleri siparişin tamamı için gir: kargo, paket, hizmet bedeli, işlem ücreti vb. Olmayan gider için 0 yaz.")
+    margin_text=""
+    if commission_mode=="Oran (%)":
+        margin_text=st.text_input("Hedef satış marjı (%) — isteğe bağlı",placeholder="Örnek: 15",key=price_key+"_margin")
+    inputs=[price_text,shipping_text,packaging_text,other_text,rate_text,fee_vat_text,commission_text]
+    if any(not text(v) for v in inputs):
+        st.info("Satış fiyatını ve giderleri doldur; hesap anında görünecek.")
+        return
+    try:
+        price=profit_decimal(price_text,"Satış fiyatı","9999999999.99")
+        shipping=profit_decimal(shipping_text,"Kargo")
+        packaging=profit_decimal(packaging_text,"Paketleme")
+        other=profit_decimal(other_text,"Diğer kesintiler")
+        rate=None
+        amount=None
+        if commission_mode=="Oran (%)":
+            rate=profit_decimal(rate_text,"Komisyon oranı","100",places=4)
+            fee_vat=profit_decimal(fee_vat_text,"Komisyon KDV oranı","100")
+            rate=rate*(1+fee_vat/100)
+            if rate>=100:
+                raise ValueError("KDV dahil toplam komisyon oranı %100'den düşük olmalı.")
+        else:
+            amount=profit_decimal(commission_text,"Komisyon")
+        target_margin=profit_decimal(margin_text,"Hedef marj","99.99") if text(margin_text) else None
+        result=profit_calculate(cost,price,int(qty),rate,amount,shipping,packaging,other,target_margin)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    st.markdown("#### Tahmini satış sonucu")
+    a,b,c=st.columns(3)
+    a.metric("KDV dahil satış toplamı",purchase_money(result["turnover"]))
+    b.metric("Toplam gider",purchase_money(result["costs"]))
+    c.metric("Satıştan kalan",purchase_money(result["remaining"]))
+    if result["remaining"]>0:
+        st.success("Girilen tutarlara göre satıştan kalan pozitif.")
+    elif result["remaining"]<0:
+        st.error("Girilen tutarlara göre satış zarar gösteriyor.")
+    else:
+        st.info("Girilen tutarlara göre başa baş satış.")
+    st.write(f"Satışa göre kalan oran: %{result['margin']:.2f}")
+    st.dataframe(pd.DataFrame([
+        {"Kalem":"Ürün alış maliyeti","Tutar (TL)":float(result["product_cost"])},
+        {"Kalem":"Komisyon","Tutar (TL)":float(result["commission"])},
+        {"Kalem":"Kargo","Tutar (TL)":float(result["shipping"])},
+        {"Kalem":"Paketleme","Tutar (TL)":float(result["packaging"])},
+        {"Kalem":"Diğer kesintiler","Tutar (TL)":float(result["other"])},
+    ]),hide_index=True,use_container_width=True,column_config={"Tutar (TL)":st.column_config.NumberColumn(format="%.2f TL")})
+    if rate is not None:
+        st.write("KDV dahil toplam komisyon oranı:",f"%{rate:.4f}".rstrip("0").rstrip("."))
+        if result["break_even"] is not None:
+            st.metric("Başa baş birim satış fiyatı",purchase_money(result["break_even"]))
+        if target_margin is not None:
+            if result["target_price"] is None:
+                st.warning("Bu gider ve komisyon oranıyla seçilen hedef marj için geçerli bir fiyat hesaplanamadı.")
+            else:
+                st.metric(f"%{target_margin:g} hedef marj için birim satış fiyatı",purchase_money(result["target_price"]))
+    st.caption("Bu sonuç KDV dahil nakit farkı tahminidir; muhasebesel net kâr değildir. KDV mahsupları, gelir/kurumlar vergisi, iade ve girilmeyen giderler hesaba katılmaz. Komisyon ve giderleri kendi fatura/hesap dökümünden kontrol et.")
+
+
 def main():
     try:
         sb = get_supabase()
@@ -1366,7 +1526,7 @@ def main():
     st.info("Pazaryeri API bağlantıları henüz kurulmadı. Buradaki değişiklikler yalnızca merkezi veritabanına kaydedilir.")
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
-    page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi",
+    page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Kâr Hesaplama",
                             "Stok Yönetimi", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Trendyol"], horizontal=True, label_visibility="collapsed")
     low = df[df["stock"].fillna(0) <= df["min_stock"].fillna(2)]
 
@@ -1435,6 +1595,9 @@ def main():
                             st.info("Değişiklik yok.")
                     except ValueError as exc:
                         st.error(str(exc))
+
+    elif page == "Kâr Hesaplama":
+        profit_page(rows)
 
     elif page == "Stok Yönetimi":
         st.caption("Faturalı stok girişi ve maliyet güncellemesi için Mal Alımı bölümünü kullan. Buradaki stok işlemleri alış maliyetini değiştirmez.")
