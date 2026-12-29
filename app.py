@@ -64,7 +64,7 @@ def import_excel(file, sb):
 "ecza1": ["Ecza1 Fiyatı"],
 "farmazon": ["Farmazon Fiyatı"],
 "ciceksepeti": ["ÇiçekSepeti Fiyatı"],
-"shopier": ["Shopier Fiyatı"],,
+"shopier": ["Shopier Fiyatı"],
         "min_stock": ["Minimum Stok", "Minimum stok uyarısı"],
         "description": ["Açıklama", "Ürün açıklaması"]
     }
