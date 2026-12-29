@@ -1937,7 +1937,7 @@ STOCK_SOURCES = {
     "manual_in":"Manuel stok girişi","manual_out":"Manuel stok çıkışı",
     "manual_adjust":"Manuel stok düzeltme","stock":"Stok Yönetimi",
     "purchase":"Mal Alımı","count":"Depo Sayımı","excel":"Excel Aktarımı",
-    "product":"Ürün Yönetimi"
+    "product":"Ürün Yönetimi","field_sale":"Saha Satışı"
 }
 STOCK_WRITE_PAGES = {
     "Stok Yönetimi":"stock","Mal Alımı":"purchase","Depo Sayımı":"count",
@@ -2115,6 +2115,277 @@ def stock_movements_page(sb,products):
                            "koza_stok_hareketleri.csv",mime="text/csv")
 
 
+# Saha siparişleri: sipariş kaydı stok değiştirmez; yalnız fatura onayı işlemsel stok çıkışı yapar.
+FIELD_ORDERS = "koza_field_orders"
+FIELD_CUSTOMERS = "koza_field_customers"
+FIELD_STATUS = {"pending": "Fatura bekliyor", "invoiced": "Faturalandı", "cancelled": "İptal"}
+FIELD_HEADER = ("id,customer,created_by,created_at,note,payment_note,status,lines,gross_total,"
+                "invoice_no,invoice_date,invoiced_at,invoiced_by,cancelled_at,cancelled_by")
+FIELD_SAFE_ERRORS = {
+    "Sipariş bilgileri geçersiz.", "Sipariş satırı gerekli.", "Sipariş 1-200 ürün içermelidir.",
+    "Sipariş kimliği başka bir kayıtla kullanılmış.", "Geçersiz ürün, adet veya satış fiyatı.",
+    "Aynı ürünü tek satırda birleştirin.", "Ürün bilgisi değişti. Sipariş satırını yeniden ekleyin.",
+    "Geçerli fatura numarası ve tarihi zorunludur.", "Sipariş bulunamadı.",
+    "Bu sipariş önceden faturalanmış.", "İptal edilen sipariş faturalanamaz.",
+    "Bu fatura numarası başka bir siparişte kullanılmış.",
+    "Ürün barkodu, KDV veya SKU değişmiş; stok değiştirilmedi.",
+    "Stok yetersiz; siparişin hiçbir stoğu düşürülmedi.",
+    "İşlem yapan kişi geçersiz.", "Faturalanmış sipariş buradan iptal edilemez.",
+}
+
+
+def field_error(exc):
+    msg = getattr(exc, "message", None)
+    return msg if msg in FIELD_SAFE_ERRORS else None
+
+
+def field_amount(value):
+    return Decimal(str(value or 0))
+
+
+def field_draft_table(lines, rows, saved=False):
+    lookup = {r["sku"]: r for r in rows}
+    result = []
+    for line in lines:
+        current = lookup.get(line["sku"])
+        stock = int(current.get("stock") or 0) if current else None
+        cost = field_amount(line.get("cost_snapshot") if saved else (current or {}).get("cost"))
+        qty = int(line["quantity"])
+        price = field_amount(line["unit_gross"])
+        result.append({
+            "Ürün": line.get("product_name") or line.get("name") or line["sku"],
+            "Barkod": line.get("barcode"), "Adet": qty,
+            "Birim satış (KDV dahil)": float(price), "Satış toplamı": float(qty * price),
+            "Birim alış (KDV dahil)": float(cost),
+            "Güncel merkez stok": stock, "Stok durumu": "Yeterli" if stock is not None and stock >= qty else "Kontrol et",
+        })
+    return result
+
+
+def field_summary(lines, rows, saved=False):
+    preview = field_draft_table(lines, rows, saved)
+    total = sum((field_amount(l["unit_gross"]) * int(l["quantity"]) for l in lines), Decimal("0"))
+    costs = sum((field_amount(r["Birim alış (KDV dahil)"]) * r["Adet"] for r in preview), Decimal("0"))
+    a, b = st.columns(2)
+    a.metric("Toplam adet", sum(int(l["quantity"]) for l in lines))
+    b.metric("Sipariş toplamı (KDV dahil)", purchase_money(total))
+    st.caption(f"Alış-satış farkı (gider ve vergi öncesi, KDV dahil): {purchase_money(total - costs)}")
+    if preview:
+        st.dataframe(pd.DataFrame(preview), hide_index=True, use_container_width=True)
+    return preview
+
+
+def field_save_pending(sb):
+    payload = st.session_state.get("field_pending")
+    if not payload:
+        return
+    try:
+        result = audit_scalar(sb.rpc("koza_field_order_save", payload).execute().data)
+        if not isinstance(result, dict) or result.get("id") != payload["p_id"]:
+            raise RuntimeError("Sipariş sonucu doğrulanamadı.")
+        st.session_state.pop("field_pending", None)
+        st.session_state.pop("field_draft", None)
+        st.session_state.pop("field_draft_id", None)
+        st.session_state["field_notice"] = "Sipariş kaydedildi. Stok değişmedi."
+        st.session_state["field_open_history"] = True
+        st.rerun()
+    except Exception as exc:
+        msg = field_error(exc)
+        if msg:
+            st.session_state.pop("field_pending", None)
+            st.error(msg)
+        else:
+            st.warning("Siparişin kayıt sonucu doğrulanamadı. Aynı kayıt kimliğiyle tekrar kontrol edebilirsin.")
+
+
+def field_new_order(sb, rows, actor):
+    if not actor:
+        st.warning("Yeni sipariş almak için soldan işlem yapan kişiyi seç: Murat veya Zühal.")
+        return
+    if st.session_state.get("field_pending"):
+        st.warning("Önceki kaydın sonucu doğrulanamadı. Sipariş iki kez kaydedilmez; önce aynı kaydı kontrol et.")
+        if st.button("Sipariş kaydını doğrula / yeniden dene", type="primary", key="field_retry"):
+            field_save_pending(sb)
+        return
+    if "field_draft_id" not in st.session_state:
+        st.session_state["field_draft_id"] = str(uuid.uuid4())
+        st.session_state["field_draft"] = []
+    did = st.session_state["field_draft_id"]
+    lines = st.session_state["field_draft"]
+    try:
+        customers = sb.table(FIELD_CUSTOMERS).select("name").order("name").limit(1000).execute().data
+    except Exception:
+        st.error("Müşteri listesi okunamadı. Saha Siparişleri SQL kurulumunu kontrol edin.")
+        return
+    names = [r["name"] for r in customers]
+    selected = st.selectbox("Müşteri / Firma", ["", *names, "__new__"], key="field_customer_" + did,
+                            format_func=lambda v: "Müşteri seç" if not v else ("+ Yeni müşteri" if v == "__new__" else v))
+    customer = st.text_input("Yeni müşteri unvanı", key="field_newcustomer_" + did, max_chars=250).strip() if selected == "__new__" else selected
+    note = st.text_area("Sipariş notu", key="field_note_" + did, max_chars=4000)
+    payment_note = st.text_input("Ödeme bilgisi / notu (isteğe bağlı)", placeholder="Peşin, vadeli, banka, vb.",
+                                 key="field_payment_" + did, max_chars=500)
+    st.markdown("#### Ürün ekle")
+    stock_camera_input("field")
+    search = st.text_input("Barkod, ürün adı veya SKU", key="field_barcode", placeholder="Barkodu okut veya ürün adını yaz").strip()
+    found = []
+    if search:
+        exact = [r for r in rows if normalized_barcode(r.get("barcode")) == normalized_barcode(search) or r["sku"].casefold() == search.casefold()]
+        found = exact or find_products(rows, search)
+    if search and not found:
+        st.warning("Ürün bulunamadı.")
+    if not search:
+        st.caption("Kamerayla barkod okut veya ürün adını yazarak ara.")
+    if found:
+        item = pick_product(found, "field_product_" + did + "_" + search)
+        if item:
+            existing = next((l for l in lines if l["sku"] == item["sku"]), None)
+            a, b = st.columns(2)
+            a.metric("Güncel merkez stok", int(item.get("stock") or 0))
+            b.metric("Birim alış (KDV dahil)", purchase_money(item.get("cost") or 0,3))
+            with st.form("field_line_" + did + "_" + item["sku"], clear_on_submit=True):
+                qty = st.number_input("Sipariş adedi", min_value=1, max_value=INT_MAX,
+                                      value=int(existing["quantity"]) if existing else 1, step=1)
+                unit = st.text_input("Birim satış fiyatı (KDV dahil TL)", value=str(existing["unit_gross"]).replace(".", ",") if existing else "",
+                                     placeholder="Örnek: 150,00")
+                if st.form_submit_button("Ürün adedini / fiyatını güncelle" if existing else "Siparişe ekle"):
+                    try:
+                        price = parse_number(unit, "trendyol")
+                        if price <= 0:
+                            raise ValueError("Satış fiyatı sıfırdan büyük olmalıdır.")
+                        if not existing and len(lines) >= 200:
+                            raise ValueError("Bir siparişte en fazla 200 farklı ürün olabilir.")
+                        if item.get("vat") is None:
+                            raise ValueError("Ürünün KDV oranı tanımlı değil.")
+                        entry = {"sku": item["sku"], "barcode": item.get("barcode"), "name": item["name"],
+                                 "quantity": int(qty), "unit_gross": format_number(price, 2)}
+                        st.session_state["field_draft"] = [entry if l["sku"] == item["sku"] else l for l in lines] if existing else lines + [entry]
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+    st.divider()
+    st.markdown("#### Siparişteki ürünler")
+    if not lines:
+        st.info("Henüz siparişe ürün eklenmedi.")
+        return
+    preview = field_summary(lines, rows)
+    if any(r["Stok durumu"] != "Yeterli" for r in preview):
+        st.warning("Bazı adetler güncel stoktan fazla veya ürün artık aktif değil. Sipariş kaydedilebilir; faturalama stok yeterli olmadan yapılamaz.")
+    choice = st.selectbox("Kaldırılacak ürün", [l["sku"] for l in lines],
+                          format_func=lambda sku: next(l["name"] for l in lines if l["sku"] == sku),
+                          key="field_remove_" + did)
+    if st.button("Seçili ürünü kaldır", key="field_remove_click"):
+        st.session_state["field_draft"] = [l for l in lines if l["sku"] != choice]
+        st.rerun()
+    with st.form("field_save_" + did):
+        confirm = st.checkbox("Müşteri, adet ve KDV dahil satış fiyatlarını kontrol ettim.")
+        if st.form_submit_button("Siparişi kaydet (stok düşmez)", type="primary"):
+            if not customer or not confirm:
+                st.error("Müşteriyi seç ve siparişi onayla.")
+            else:
+                st.session_state["field_pending"] = {"p_id": did, "p_actor": actor, "p_customer": customer,
+                    "p_note": note, "p_payment_note": payment_note,
+                    "p_lines": [{k: l[k] for k in ("sku", "barcode", "quantity", "unit_gross")} for l in lines]}
+                field_save_pending(sb)
+
+
+def field_order_history(sb, rows, actor):
+    filter_label = st.radio("Durum", ["Fatura bekliyor", "Faturalandı", "İptal", "Tümü"], horizontal=True, key="field_status_filter")
+    try:
+        q = sb.table(FIELD_ORDERS).select(FIELD_HEADER)
+        for key, label in FIELD_STATUS.items():
+            if filter_label == label:
+                q = q.eq("status", key)
+        orders = q.order("created_at", desc=True).order("id").limit(200).execute().data
+    except Exception:
+        st.warning("Sipariş kayıtları okunamadı. Saha Siparişleri SQL kurulumunu kontrol edin.")
+        return
+    search = st.text_input("Müşteri, sipariş veya fatura ara", key="field_history_search").strip().casefold()
+    orders = [o for o in orders if not search or any(search in str(o.get(k) or "").casefold() for k in ("customer", "id", "invoice_no"))]
+    st.caption("Seçilen duruma göre son 200 kayıt. Tüm kullanıcılar aynı siparişleri görür.")
+    if not orders:
+        st.info("Bu seçime ait sipariş bulunmuyor.")
+        return
+    a, b = st.columns(2)
+    a.metric("Sipariş sayısı", len(orders))
+    b.metric("Toplam tutar", purchase_money(sum((field_amount(o["gross_total"]) for o in orders), Decimal("0"))))
+    st.dataframe(pd.DataFrame([{
+        "Sipariş": o["id"][:8].upper(), "Müşteri": o["customer"], "Alan kişi": STOCK_ACTORS.get(o["created_by"], "—"),
+        "Durum": FIELD_STATUS.get(o["status"], "—"),
+        "Toplam (TL)": float(o["gross_total"]), "Fatura no": o.get("invoice_no") or "",
+    } for o in orders]), hide_index=True, use_container_width=True)
+    lookup = {o["id"]: o for o in orders}
+    selected = st.selectbox("Siparişi aç", list(lookup), format_func=lambda i: f"{i[:8].upper()} | {lookup[i]['customer']} | {purchase_money(lookup[i]['gross_total'])}",
+                            key="field_history_pick_" + filter_label)
+    order = lookup[selected]
+    st.markdown("#### " + order["customer"])
+    stamp = pd.to_datetime(order.get("created_at"), utc=True, errors="coerce")
+    if not pd.isna(stamp):
+        st.caption("Sipariş tarihi: " + stamp.tz_convert("Europe/Istanbul").strftime("%d.%m.%Y %H:%M"))
+    st.write("Siparişi alan:", STOCK_ACTORS.get(order["created_by"], "—"))
+    if order.get("note"):
+        st.write("Not:", order["note"])
+    if order.get("payment_note"):
+        st.write("Ödeme bilgisi:", order["payment_note"])
+    preview = field_summary(order["lines"], rows, saved=True)
+    if order["status"] == "invoiced":
+        st.success(f"Fatura: {order['invoice_no']} · {order['invoice_date']} · {STOCK_ACTORS.get(order['invoiced_by'], '—')}. Stok çıkışı kayıtlı.")
+        return
+    if order["status"] == "cancelled":
+        st.info("Sipariş iptal edilmiş; stok değişmedi.")
+        return
+    if not actor:
+        st.info("Faturalama veya iptal için soldan işlem yapan kişiyi seç.")
+        return
+    enough = all(r["Stok durumu"] == "Yeterli" for r in preview)
+    if not enough:
+        st.warning("Güncel stok yetersiz veya ürün değişmiş. Önce ürünleri kontrol et; stok eksiye düşmez.")
+    st.markdown("#### Fatura kesildikten sonra")
+    st.caption("Faturayı Bizim Hesap'ta normal şekilde kes. Bu ekran fatura oluşturmaz; kesilmiş faturanın numarasını kaydedip merkez stoku düşürür. Pazaryerleri şimdilik güncellenmez.")
+    with st.form("field_invoice_" + selected):
+        invoice_no = st.text_input("Kesilmiş fatura numarası", max_chars=120)
+        invoice_date = st.date_input("Fatura tarihi", value=datetime.now(ORDER_TZ).date(),
+                                     max_value=datetime.now(ORDER_TZ).date(), format="DD.MM.YYYY")
+        confirm = st.checkbox("Fatura gerçekten kesildi; ürün ve adetler doğru. Merkez stoktan düşmeyi onaylıyorum.")
+        if st.form_submit_button("Faturayı kaydet ve stoktan düş", type="primary", disabled=not enough):
+            if not invoice_no.strip() or invoice_date is None or not confirm:
+                st.error("Fatura numarası, tarihi ve onay zorunludur.")
+            else:
+                try:
+                    result = audit_scalar(sb.rpc("koza_field_order_invoice", {"p_id": selected, "p_actor": actor,
+                        "p_invoice_no": invoice_no.strip(), "p_invoice_date": invoice_date.isoformat()}).execute().data)
+                    if not isinstance(result, dict) or result.get("status") != "invoiced" or result.get("id") != selected:
+                        raise RuntimeError("Sonuç doğrulanamadı.")
+                    st.session_state["field_notice"] = "Fatura kaydedildi; merkez stok çıkışı bir kez işlendi."
+                    st.rerun()
+                except Exception as exc:
+                    st.error(field_error(exc) or "Faturalama sonucu doğrulanamadı. Siparişin durumunu yenile; tekrar işlemden önce kontrol et.")
+    with st.expander("Bekleyen siparişi iptal et"):
+        confirm_cancel = st.checkbox("Bu siparişi iptal etmek istiyorum (stok değişmez).", key="field_cancel_confirm_" + selected)
+        if st.button("Siparişi iptal et", disabled=not confirm_cancel, key="field_cancel_" + selected):
+            try:
+                result = audit_scalar(sb.rpc("koza_field_order_cancel", {"p_id": selected, "p_actor": actor}).execute().data)
+                if not isinstance(result, dict) or result.get("status") != "cancelled" or result.get("id") != selected:
+                    raise RuntimeError("Sonuç doğrulanamadı.")
+                st.session_state["field_notice"] = "Sipariş iptal edildi. Stok değişmedi."
+                st.rerun()
+            except Exception as exc:
+                st.error(field_error(exc) or "İptal sonucu doğrulanamadı. Sipariş durumunu yenileyip kontrol et.")
+
+
+def field_orders_page(sb, rows, actor):
+    st.subheader("Saha Siparişleri / Toptan Satış")
+    st.info("Sipariş alınca stok düşmez veya rezerve edilmez. Yalnız fatura kesildiğinde onayla; stok çıkışı o zaman gerçekleşir.")
+    if st.session_state.get("field_notice"):
+        st.success(st.session_state.pop("field_notice"))
+    if st.session_state.pop("field_open_history", False):
+        st.session_state["field_mode"] = "Kayıtlı Siparişler"
+    mode = st.radio("Saha siparişleri", ["Yeni Sipariş", "Kayıtlı Siparişler"], horizontal=True, key="field_mode")
+    if mode == "Yeni Sipariş":
+        field_new_order(sb, rows, actor)
+    else:
+        field_order_history(sb, rows, actor)
+
+
 def main():
     try:
         sb = get_supabase()
@@ -2130,7 +2401,7 @@ def main():
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Kâr Hesaplama",
-                            "Stok Yönetimi", "Stok Hareketleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol"], horizontal=True, label_visibility="collapsed")
+                            "Stok Yönetimi", "Stok Hareketleri", "Saha Siparişleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol"], horizontal=True, label_visibility="collapsed")
     actor=st.sidebar.selectbox("İşlem yapan kişi",["","zuhal","murat"],
                                format_func=lambda k:STOCK_ACTORS.get(k,"Kişi seç"),
                                key="koza_stock_actor")
@@ -2257,6 +2528,9 @@ def main():
 
     elif page == "Stok Hareketleri":
         stock_movements_page(sb, rows)
+
+    elif page == "Saha Siparişleri":
+        field_orders_page(sb, rows, actor)
 
     elif page == "Mal Alımı":
         purchase_page(sb, rows)
