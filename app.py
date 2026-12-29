@@ -1268,6 +1268,90 @@ def purchase_page(sb, rows):
 
 
 
+def product_purchase_rows(sb, sku):
+    """Read only: all purchase lines for this exact product SKU."""
+    records = []
+    offset = 0
+    while True:
+        page = sb.table(PURCHASE_LINES).select(
+            "invoice_id,line_no,quantity,unit_gross,vat,gross_total,cost_after,"
+            "koza_purchase_invoices(id,supplier,invoice_no,invoice_date,created_at,document_path,document_name,document_mime)"
+        ).eq("sku", sku).order("invoice_id").order("line_no").range(offset, offset + 499).execute().data
+        records.extend(page)
+        if len(page) < 500:
+            break
+        offset += 500
+    return sorted(records, key=lambda line: (
+        (line.get("koza_purchase_invoices") or {}).get("invoice_date") or "",
+        (line.get("koza_purchase_invoices") or {}).get("created_at") or "",
+        line.get("line_no") or 0
+    ), reverse=True)
+
+
+def product_purchase_history(sb, product):
+    sku = product["sku"]
+    st.markdown("#### Ürün alış geçmişi")
+    cost = product.get("cost")
+    st.metric("Güncel ortalama alış maliyeti (KDV dahil)", "Tanımsız" if cost is None else purchase_money(cost, 3))
+    try:
+        lines = product_purchase_rows(sb, sku)
+    except Exception:
+        st.warning("Bu ürünün alış geçmişi şu anda yüklenemedi. Ürün ve stok bilgileri etkilenmedi.")
+        return
+    if not lines:
+        st.info("Bu ürün için henüz faturalı mal alımı kaydı yok. Önceden Excel ile aktarılan stokların tedarikçisi burada görünmez.")
+        return
+    records = []
+    invoices = {}
+    for line in lines:
+        invoice = line.get("koza_purchase_invoices") or {}
+        if invoice.get("id"):
+            invoices[invoice["id"]] = invoice
+        records.append({
+            "Alış Tarihi": invoice.get("invoice_date"),
+            "Tedarikçi": invoice.get("supplier") or "—",
+            "Fatura No": invoice.get("invoice_no") or "—",
+            "Alınan Adet": line["quantity"],
+            "Birim Alış (KDV Dahil)": float(line["unit_gross"]),
+            "KDV (%)": float(line["vat"]),
+            "Satır Toplamı (KDV Dahil)": float(line["gross_total"]),
+            "Alış Sonrası Ortalama Maliyet": float(line["cost_after"]),
+            "Fatura Belgesi": "Var" if invoice.get("document_path") else "Yok"
+        })
+    latest = records[0]
+    st.write("Son alış:", latest["Tedarikçi"], "|", latest["Alış Tarihi"] or "—")
+    st.dataframe(pd.DataFrame(records), hide_index=True, use_container_width=True,
+                 column_config={
+                     "Birim Alış (KDV Dahil)": st.column_config.NumberColumn(format="%.3f TL"),
+                     "Satır Toplamı (KDV Dahil)": st.column_config.NumberColumn(format="%.2f TL"),
+                     "Alış Sonrası Ortalama Maliyet": st.column_config.NumberColumn(format="%.3f TL")
+                 })
+    st.caption("Geçmişteki alış fiyatları faturadan gelir. Güncel ortalama maliyet ürün kartındaki son değerdir.")
+    docs = {iid: inv for iid, inv in invoices.items() if inv.get("document_path")}
+    if not docs:
+        st.caption("Bu ürüne ait fatura belgesi henüz eklenmemiş.")
+        return
+    iid = st.selectbox("Fatura belgesi seç", list(docs),
+                       format_func=lambda i: f"{docs[i]['invoice_date']} | {docs[i]['supplier']} | {docs[i]['invoice_no']}",
+                       key="product_purchase_invoice_" + sku)
+    invoice = docs[iid]
+    path = invoice["document_path"]
+    st.write("Fatura belgesi:", invoice.get("document_name") or "Fatura")
+    # No uploads or writes here; documents are fetched only on demand.
+    if st.button("Fatura belgesini hazırla", key="product_purchase_prepare_" + sku + "_" + iid):
+        try:
+            data = sb.storage.from_(PURCHASE_BUCKET).download(path)
+            st.session_state["product_purchase_document_ready"] = (sku, iid, path, data)
+        except Exception:
+            st.error("Fatura belgesi indirilemedi.")
+    ready = st.session_state.get("product_purchase_document_ready")
+    if ready and ready[:3] == (sku, iid, path):
+        st.download_button("Fatura belgesini indir", ready[3],
+                           file_name=invoice.get("document_name") or "fatura",
+                           mime=invoice.get("document_mime") or "application/octet-stream",
+                           key="product_purchase_download_" + sku + "_" + iid)
+
+
 def main():
     try:
         sb = get_supabase()
@@ -1305,12 +1389,14 @@ def main():
             found = found[found["stock"].fillna(0) <= found["min_stock"].fillna(2)]
         st.caption(f"{len(found)} ürün")
         table(found, BASIC)
-        selected = pick_product(find_products(rows, q), "detail_product")
+        visible_skus = set(found["sku"].tolist())
+        selected = pick_product([r for r in rows if r["sku"] in visible_skus], "detail_product")
         if selected:
             st.caption(f"SKU: {selected['sku']} | Barkod: {selected['barcode']}")
             st.write(f"**{selected['name']}**")
             st.write(f"Marka: {text(selected.get('brand')) or '—'} · Kategori: {text(selected.get('category')) or '—'}")
             st.write(f"Merkez stok: {selected.get('stock', 0)} · Minimum stok: {selected.get('min_stock', 2)}")
+            product_purchase_history(sb, selected)
         st.download_button("Tüm ürünleri Excel indir", excel_bytes(df), "koza_urun_listesi.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         st.download_button("Tüm ürünleri CSV indir", df.rename(columns=LABELS).to_csv(index=False).encode("utf-8-sig"),
