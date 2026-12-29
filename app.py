@@ -2386,6 +2386,224 @@ def field_orders_page(sb, rows, actor):
         field_order_history(sb, rows, actor)
 
 
+# Hepsiburada SIT bağlantısı: yalnızca GET ve sabit test adresleri.
+# Test sayfası merkez depo, canlı pazaryeri ve Supabase'e hiçbir veri yazmaz.
+HB_TEST_ENDPOINTS = {
+    "listings": "https://listing-external-sit.hepsiburada.com/listings/merchantid/",
+    "orders": "https://oms-external-sit.hepsiburada.com/orders/merchantid/",
+}
+
+
+def hb_test_config():
+    try:
+        merchant_id = str(st.secrets["HEPSIBURADA_TEST_MERCHANT_ID"]).strip()
+        secret_key = str(st.secrets["HEPSIBURADA_TEST_SECRET_KEY"]).strip()
+        user_agent = str(st.secrets["HEPSIBURADA_TEST_USER_AGENT"]).strip()
+    except Exception:
+        raise ValueError("Streamlit Secrets bölümünde üç Hepsiburada test bilgisi tanımlı olmalıdır.") from None
+    try:
+        merchant_id = str(uuid.UUID(merchant_id))
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("Hepsiburada test Merchant ID geçerli bir kimlik değil. Secrets bölümünü kontrol et.") from None
+    if not secret_key or secret_key == "BURAYA_SECRET_KEY" or any(c in secret_key for c in "\r\n"):
+        raise ValueError("Hepsiburada test Secret Key eksik veya geçersiz.")
+    if user_agent != "kozadukkan_dev":
+        raise ValueError("Hepsiburada test User-Agent kozadukkan_dev olmalıdır.")
+    return merchant_id, secret_key, user_agent
+
+
+def hb_test_get(kind, offset=0, limit=20):
+    if kind not in HB_TEST_ENDPOINTS:
+        raise ValueError("Desteklenmeyen test sorgusu.")
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0 or not isinstance(limit, int) or not 1 <= limit <= 50:
+        raise ValueError("Geçersiz sayfalama.")
+    merchant_id, secret_key, user_agent = hb_test_config()
+    token = base64.b64encode((merchant_id + ":" + secret_key).encode("utf-8")).decode("ascii")
+    url = HB_TEST_ENDPOINTS[kind] + merchant_id + "?" + urlencode({"offset": offset, "limit": limit})
+    req = Request(url, method="GET", headers={
+        "Authorization": "Basic " + token,
+        "User-Agent": user_agent,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+    })
+    try:
+        # Basic Auth başlığı yönlendirmelerle başka adreslere taşınmasın.
+        with build_opener(NoRedirect()).open(req, timeout=25) as response:
+            raw = response.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                raise ValueError("Test yanıtı çok büyük. Daha küçük bir sayfa seç.")
+            data = json.loads(raw)
+        return data
+    except HTTPError as exc:
+        code = exc.code
+        messages = {
+            400: "Test isteği kabul edilmedi. Sayfalama ve hesap ayarlarını kontrol et.",
+            401: "Test Merchant ID veya Secret Key kabul edilmedi. Secrets bilgilerini kontrol et.",
+            403: "Test hesabının bu servise erişim izni yok. Hepsiburada yetkisini kontrol et.",
+            404: "Test hesabı veya sorgulanan servis bulunamadı.",
+            429: "İstek sınırına ulaşıldı. Biraz bekle ve yeniden dene.",
+        }
+        raise ValueError(f"HTTP {code}: " + messages.get(code, "Test servisi isteği tamamlayamadı.")) from None
+    except (URLError, TimeoutError, OSError):
+        raise ValueError("Hepsiburada test bağlantısı kurulamadı veya zaman aşımına uğradı.") from None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("Hepsiburada test servisi geçerli JSON yanıtı döndürmedi.") from None
+
+
+def hb_test_field(record, *keys):
+    if not isinstance(record, dict):
+        return None
+    lowered = {str(k).casefold(): v for k, v in record.items()}
+    for name in keys:
+        value = lowered.get(name.casefold())
+        if value is not None and value != "":
+            return value
+    return None
+
+
+def hb_test_scalar(record, *keys):
+    value = hb_test_field(record, *keys)
+    if isinstance(value, (str, int, float, bool)):
+        return value
+    return None
+
+
+def hb_test_count(payload):
+    count = hb_test_scalar(payload, "totalCount", "totalElements", "total")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        return count
+    if isinstance(count, str) and count.isdigit():
+        return int(count)
+    return None
+
+
+def hb_test_extract(payload, kind):
+    if kind not in HB_TEST_ENDPOINTS:
+        raise ValueError("Desteklenmeyen test sorgusu.")
+    # Yalnız açıkça liste olarak dönen veriyi kabul et. 200 ile dönen hata
+    # mesajlarını başarılı boş liste olarak göstermeyelim.
+    if isinstance(payload, list):
+        return payload, None
+    if not isinstance(payload, dict):
+        raise ValueError("Test yanıtı beklenen liste biçiminde değil.")
+    keys = ("listings", "items", "content", "data", "result") if kind == "listings" else ("items", "orders", "content", "data", "result")
+    for key in keys:
+        value = hb_test_field(payload, key)
+        if isinstance(value, list):
+            return value, hb_test_count(payload)
+        if isinstance(value, dict):
+            for inner_key in keys:
+                inner = hb_test_field(value, inner_key)
+                if isinstance(inner, list):
+                    total = hb_test_count(payload)
+                    return inner, total if total is not None else hb_test_count(value)
+    raise ValueError("Test servisi beklenen liste alanını döndürmedi. Ham yanıt güvenlik nedeniyle gösterilmedi.")
+
+
+def hb_test_price(record):
+    value = hb_test_field(record, "price", "unitPrice", "totalPrice")
+    if isinstance(value, dict):
+        value = hb_test_scalar(value, "amount", "value")
+    return value if isinstance(value, (str, int, float)) and not isinstance(value, bool) else None
+
+
+def hb_test_listing_rows(items):
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Test envanterinde beklenmeyen kayıt biçimi var.")
+        result.append({
+            "HB SKU": hb_test_scalar(item, "hepsiburadaSku", "hbSku"),
+            "Satıcı SKU": hb_test_scalar(item, "merchantSku", "sellerSku"),
+            "Ürün adı": hb_test_scalar(item, "productName", "name", "title"),
+            "Test stoku": hb_test_scalar(item, "availableStock", "stock", "stockQuantity"),
+            "Test fiyatı (TL)": hb_test_price(item),
+            "Durum": hb_test_scalar(item, "isSalable", "salable", "status"),
+        })
+    return result
+
+
+def hb_test_order_rows(items):
+    result = []
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Test siparişinde beklenmeyen kayıt biçimi var.")
+        nested = hb_test_field(item, "items", "orderItems", "lines")
+        lines = nested if isinstance(nested, list) and nested else [item]
+        for line in lines:
+            if not isinstance(line, dict):
+                raise ValueError("Test sipariş satırı beklenen biçimde değil.")
+            result.append({
+                "Sipariş no": hb_test_scalar(line, "orderNumber", "orderNo") or hb_test_scalar(item, "orderNumber", "orderNo"),
+                "Satır ID": hb_test_scalar(line, "id", "lineItemId", "orderLineItemId"),
+                "HB SKU": hb_test_scalar(line, "sku", "hepsiburadaSku", "hbSku"),
+                "Satıcı SKU": hb_test_scalar(line, "merchantSku", "sellerSku"),
+                "Ürün adı": hb_test_scalar(line, "productName", "name"),
+                "Adet": hb_test_scalar(line, "quantity", "qty"),
+                "Durum": hb_test_scalar(line, "status", "orderStatus") or hb_test_scalar(item, "status", "orderStatus"),
+                "Sipariş tarihi": hb_test_scalar(line, "orderDate", "createdDate") or hb_test_scalar(item, "orderDate", "createdDate"),
+            })
+    # Adres, alıcı adı, telefon, e-posta, kimlik ve diğer müşteri verileri
+    # tabloya veya oturum belleğine aktarılmaz.
+    return result
+
+
+def hepsiburada_test_page():
+    st.subheader("Hepsiburada Test Entegrasyonu")
+    st.info("TEST (SIT) · Sadece okuma. Gerçek mağazanın ürünleri, fiyatları, siparişleri ve merkez stokları değişmez.")
+    try:
+        hb_test_config()
+        st.caption("Test bağlantı bilgileri tanımlı. API anahtarları gösterilmez.")
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+
+    mode = st.radio("Test işlemi", ["Test envanterini listele", "Test siparişlerini listele"],
+                    horizontal=True, key="hb_test_mode")
+    kind = "listings" if mode == "Test envanterini listele" else "orders"
+    a, b = st.columns(2)
+    offset = a.number_input("Atlanacak kayıt sayısı", min_value=0, max_value=100000,
+                            value=0, step=20, key="hb_test_offset_" + kind)
+    limit = b.selectbox("Bir sayfadaki kayıt sayısı", [10, 20, 50], index=1, key="hb_test_limit_" + kind)
+    if kind == "orders":
+        st.caption("Ödemesi tamamlanmış, paketlenecek test siparişleri sorgulanır. Test siparişi henüz oluşturulmadıysa liste boş gelebilir.")
+    else:
+        st.caption("Hepsiburada'nın test hesabına yüklediği örnek ürünler sorgulanır. Bunlar merkez depoya aktarılmaz.")
+    signature = (kind, int(offset), int(limit))
+    if st.button("Bağlantıyı test et ve listele", type="primary", key="hb_test_fetch_" + kind):
+        # Önceki sonuçla yeni sorgunun karıştırılmasını önle.
+        st.session_state.pop("hb_test_result_" + kind, None)
+        with st.spinner("Hepsiburada test servisine bağlanılıyor..."):
+            try:
+                payload = hb_test_get(kind, int(offset), int(limit))
+                items, total = hb_test_extract(payload, kind)
+                records = hb_test_listing_rows(items) if kind == "listings" else hb_test_order_rows(items)
+                st.session_state["hb_test_result_" + kind] = {
+                    "signature": signature, "records": records, "total": total, "count": len(items),
+                    "fetched_at": datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M:%S"),
+                }
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("Test bağlantısının sonucu doğrulanamadı. Hiçbir kayıt değiştirilmedi.")
+    saved = st.session_state.get("hb_test_result_" + kind)
+    if saved and saved.get("signature") == signature:
+        st.success("Hepsiburada test API bağlantısı başarılı.")
+        a, b = st.columns(2)
+        a.metric("Bu sayfada gelen kayıt", saved["count"])
+        b.metric("API toplam kayıt bilgisi", saved["total"] if saved["total"] is not None else "Belirtilmedi")
+        st.caption("Son sorgu: " + saved["fetched_at"] + " · Türkiye saati")
+        if saved["records"]:
+            if not any(any(value is not None for value in row.values()) for row in saved["records"]):
+                st.warning("Kayıt geldi ancak alanları tanınamadı. Yanıt biçimi kontrol edilmeli.")
+            else:
+                st.dataframe(pd.DataFrame(saved["records"]), hide_index=True, use_container_width=True)
+        else:
+            st.info("Bu sayfada test kaydı bulunamadı.")
+    st.divider()
+    st.caption("Katalog gönderimi, test stok/fiyat güncellemesi ve test siparişi oluşturma sonraki aşamada açılacaktır. Bu sürümde yazma işlemi yoktur.")
+
+
 def main():
     try:
         sb = get_supabase()
@@ -2401,7 +2619,7 @@ def main():
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Kâr Hesaplama",
-                            "Stok Yönetimi", "Stok Hareketleri", "Saha Siparişleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol"], horizontal=True, label_visibility="collapsed")
+                            "Stok Yönetimi", "Stok Hareketleri", "Saha Siparişleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol", "Hepsiburada Test"], horizontal=True, label_visibility="collapsed")
     actor=st.sidebar.selectbox("İşlem yapan kişi",["","zuhal","murat"],
                                format_func=lambda k:STOCK_ACTORS.get(k,"Kişi seç"),
                                key="koza_stock_actor")
@@ -2543,6 +2761,9 @@ def main():
 
     elif page == "Trendyol":
         trendyol_page(rows)
+
+    elif page == "Hepsiburada Test":
+        hepsiburada_test_page()
 
     elif page == "Excel Aktarımı":
         st.write("Program_Yukleme sayfası bulunan .xlsx dosyasını yükleyin.")
