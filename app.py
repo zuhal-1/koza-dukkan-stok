@@ -34,7 +34,7 @@ def get_df(sb):
         "min_stock": "Minimum Stok",
         "description": "Açıklama"
     }
-    return pd.DataFrame(rows).rename(columns=columns)
+    return pd.DataFrame(rows)
 
 def import_excel(file, sb):
     df = pd.read_excel(file, sheet_name="Program_Yukleme", dtype=str)
