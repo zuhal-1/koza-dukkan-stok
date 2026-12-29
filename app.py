@@ -27,7 +27,7 @@ def get_df(c):
         FROM products ORDER BY name""", c)
 
 def import_excel(file, c):
-    df = pd.read_excel(file, sheet_name=0, dtype=str)
+    df = pd.read_excel(file, sheet_name='Program_Yukleme', dtype=str)
     aliases = {
         'sku':['İç SKU','SKU','Stok Kodu'], 'barcode':['Orijinal Barkod / GTIN','Barkod'],
         'name':['Ürün Adı','Ürün adı','Urun Adi'], 'variant':['Renk / Varyant','Varyant'],
