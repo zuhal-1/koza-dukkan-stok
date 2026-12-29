@@ -543,6 +543,207 @@ def trendyol_page(rows):
             st.info("Sorgulanan sayfada sipariş satırı bulunamadı.")
 
 
+
+# Depo sayımı: fiziksel adetler ayrı tablolarda saklanır; yalnızca
+# açık ve eksiksiz sayım, açık onaydan sonra merkez stoğa uygulanır.
+def count_fetch_lines(sb, session_id):
+    result = []
+    offset = 0
+    while True:
+        page = sb.table("koza_count_lines").select("*").eq(
+            "session_id", session_id).order("sku").range(offset, offset + 499).execute().data
+        result.extend(page)
+        if len(page) < 500:
+            return result
+        offset += 500
+
+
+def count_same_timestamp(a, b):
+    if a is None or b is None:
+        return a is None and b is None
+    return pd.to_datetime(a, utc=True) == pd.to_datetime(b, utc=True)
+
+
+def count_status(line, current):
+    if current is None:
+        return "Ürün kaydı yok"
+    if line.get("counted_quantity") is None:
+        return "Sayılmadı"
+    if (line.get("reference_stock") != current.get("stock")
+        or not count_same_timestamp(line.get("reference_updated_at"), current.get("updated_at"))):
+        return "Yeniden sayılacak"
+    return "Sayıldı"
+
+
+def count_report(lines, rows):
+    products = {r["sku"]: r for r in rows}
+    report = []
+    for line in lines:
+        current = products.get(line["sku"])
+        status = count_status(line, current)
+        qty = line.get("counted_quantity")
+        center = current.get("stock") if current is not None else None
+        report.append({
+            "SKU": line["sku"],
+            "Barkod": text((current or line).get("barcode")),
+            "Ürün adı": (current or line).get("name") or line["product_name"],
+            "Merkez stok": center,
+            "Fiziksel sayım": qty,
+            "Fark": qty - center if qty is not None and center is not None else None,
+            "Durum": status,
+        })
+    return report
+
+
+def count_csv(report):
+    return pd.DataFrame(report).to_csv(index=False).encode("utf-8-sig")
+
+
+def count_page(sb, rows):
+    st.subheader("Depo Sayımı")
+    st.info("Sayım sonuçları ayrı kaydedilir. Merkez stoklar, sen tüm sayımı açıkça onaylayana kadar değişmez. Trendyol'a hiçbir veri gönderilmez.")
+    st.warning("Sayım sırasında depoya ürün girişi veya çıkışı olursa kaydını tut. Sayılmış bir ürün hareket gördüyse onu yeniden say. Son onaydan önce hareketleri durdurup son kontrolü yap.")
+    try:
+        sessions = sb.table("koza_count_sessions").select("*").eq("status", "open").limit(1).execute().data
+        active = sessions[0] if sessions else None
+    except Exception:
+        st.error("Depo sayımı tablolarına erişilemedi. Supabase'de Depo_Sayimi_Kurulum.sql komutunun başarılı çalıştığını kontrol edin.")
+        return
+    if not active:
+        try:
+            last = sb.table("koza_count_sessions").select("*").eq("status", "applied").order(
+                "applied_at", desc=True).limit(1).execute().data
+            if last:
+                st.success("Önceki depo sayımı tamamlandı.")
+                last_lines = count_fetch_lines(sb, last[0]["id"])
+                report = [{
+                    "SKU": l["sku"], "Barkod": l.get("barcode"), "Ürün adı": l["product_name"],
+                    "Sayım öncesi stok": l.get("reference_stock"), "Sayılan stok": l.get("counted_quantity"),
+                    "Fark": l["counted_quantity"] - l["reference_stock"]
+                } for l in last_lines if l.get("counted_quantity") is not None and l.get("reference_stock") is not None]
+                st.download_button("Son tamamlanan sayım raporunu indir", count_csv(report),
+                                   "koza_tamamlanan_sayim.csv", "text/csv")
+        except Exception:
+            st.caption("Önceki sayım raporu getirilemedi.")
+        st.write(f"Mevcut {len(rows)} ürün çeşidi için yeni bir sayım başlatabilirsiniz.")
+        if st.button("Depo sayımını başlat", disabled=not rows):
+            try:
+                sb.rpc("koza_count_start").execute()
+                st.session_state["notice"] = "Depo sayımı başlatıldı. Merkez stoklar değiştirilmedi."
+                st.rerun()
+            except Exception:
+                st.error("Sayım başlatılamadı. Bağlantıyı kontrol edin.")
+        return
+
+    sid = active["id"]
+    try:
+        lines = count_fetch_lines(sb, sid)
+    except Exception:
+        st.error("Sayım listesi getirilemedi.")
+        return
+    report = count_report(lines, rows)
+    line_by_sku = {r["sku"]: r for r in lines}
+    product_by_sku = {r["sku"]: r for r in rows}
+    done = sum(r["Durum"] == "Sayıldı" for r in report)
+    uncounted = sum(r["Durum"] == "Sayılmadı" for r in report)
+    stale = sum(r["Durum"] == "Yeniden sayılacak" for r in report)
+    missing = sum(r["Durum"] == "Ürün kaydı yok" for r in report)
+    new_skus = set(product_by_sku) - set(line_by_sku)
+    cols = st.columns(3)
+    cols[0].metric("Tamamlanan ürün", f"{done}/{len(lines)}")
+    cols[1].metric("Sayılmayan ürün", uncounted + len(new_skus))
+    cols[2].metric("Yeniden sayılacak", stale)
+    st.progress(done / len(lines) if lines else 0.0)
+    st.caption("Fiziksel olarak bulunan toplam adet (girilen kayıtlar): " +
+               str(sum(l.get("counted_quantity") or 0 for l in lines)))
+    if new_skus:
+        st.warning(f"Sayım başladıktan sonra {len(new_skus)} yeni ürün eklenmiş.")
+        if st.button("Yeni ürünleri de sayıma ekle"):
+            try:
+                sb.rpc("koza_count_start").execute()
+                st.rerun()
+            except Exception:
+                st.error("Yeni ürünler sayıma eklenemedi.")
+    if missing:
+        st.error(f"Sayım listesindeki {missing} ürün artık merkez listede yok; son onay engellendi.")
+    if stale:
+        st.warning("Sayım kaydından sonra merkez ürün bilgisi değişmiş. Etkilenen ürünleri yeniden sayıp kaydet.")
+
+    st.subheader("Barkodla sayım kaydet")
+    q = st.text_input("Barkodu okut veya ürün adı / SKU yaz", key="count_query")
+    candidates = find_products([product_by_sku[s] for s in line_by_sku if s in product_by_sku], q)
+    exact = [r for r in candidates if q.strip() and normalized_barcode(r.get("barcode")) == normalized_barcode(q)]
+    if exact:
+        candidates = exact
+    if not q.strip():
+        st.caption("Barkodu klavye tipi barkod okuyucu ile okutabilir veya ürün adını yazabilirsiniz.")
+    if len(exact) > 1:
+        st.warning("Bu barkod birden fazla SKU'ya ait. Doğru ürünü seç.")
+    selected = pick_product(candidates, "count_product") if q.strip() else None
+    if selected:
+        sku = selected["sku"]
+        line = line_by_sku[sku]
+        st.write(f"**{selected['name']}**")
+        st.caption(f"Barkod: {selected['barcode']} · SKU: {sku}")
+        status = count_status(line, selected)
+        a, b = st.columns(2)
+        a.metric("Mevcut merkez stok", selected.get("stock"))
+        b.metric("Önceki sayım adedi", line["counted_quantity"] if line.get("counted_quantity") is not None else "—")
+        st.caption("Durum: " + status)
+        with st.form("count_qty_" + sid + "_" + sku, clear_on_submit=True):
+            qty = st.number_input("Fiziksel olarak sayılan toplam adet (stok yoksa 0)", min_value=0,
+                                  max_value=INT_MAX, value=None, step=1, placeholder="Adet gir")
+            confirmed = st.checkbox("Fiziksel adedi kontrol ettim.")
+            if st.form_submit_button("Sayım kaydını sakla"):
+                if qty is None or not confirmed:
+                    st.error("Fiziksel adedi girip kontrol kutusunu işaretleyin.")
+                else:
+                    try:
+                        sb.rpc("koza_count_record", {
+                            "p_session": sid, "p_sku": sku, "p_quantity": int(qty)
+                        }).execute()
+                        st.session_state["notice"] = f"{sku}: {int(qty)} adet sayım kaydedildi. Merkez stok değişmedi."
+                        st.rerun()
+                    except Exception:
+                        st.error("Sayım kaydı doğrulanamadı. İşlemi tekrar etmeden önce mevcut kaydı kontrol edin.")
+
+    st.subheader("Sayım listesi")
+    filt = st.radio("Liste filtresi", ["Tümü", "Sayılmadı", "Sayıldı", "Yeniden sayılacak", "Farklı stok"],
+                    horizontal=True, key="count_filter")
+    visible = report
+    if filt == "Farklı stok":
+        visible = [r for r in report if r["Fark"] is not None and r["Fark"] != 0]
+    elif filt != "Tümü":
+        visible = [r for r in report if r["Durum"] == filt]
+    st.dataframe(pd.DataFrame(visible, columns=["SKU", "Barkod", "Ürün adı", "Merkez stok",
+                                                "Fiziksel sayım", "Fark", "Durum"]),
+                 hide_index=True, use_container_width=True)
+    st.download_button("Sayım raporunu CSV indir", count_csv(report), "koza_depo_sayimi.csv", "text/csv")
+
+    st.subheader("Sayımı tamamla ve merkez stoğa uygula")
+    ready = bool(lines) and done == len(lines) and not new_skus and not missing and not stale
+    if not ready:
+        st.info("Bütün ürünler sayılmadan ve değişen kayıtlar yeniden kontrol edilmeden stok güncellemesi yapılamaz.")
+        return
+    delta = sum(r["Fark"] or 0 for r in report)
+    changes = sum(r["Fark"] != 0 for r in report)
+    st.write(f"Değişecek ürün çeşidi: {changes} · Toplam adet farkı: {delta:+d}")
+    st.warning("Bu işlem tüm merkez stokları fiziksel sayımla eşitler. Trendyol ve diğer satış kanallarına güncelleme göndermez.")
+    with st.form("count_finish_" + sid):
+        checked = st.checkbox("Depodaki giriş-çıkışları durdurdum, tüm sayıların güncel olduğunu kontrol ettim.")
+        phrase = st.text_input('Onay için SAYIMI ONAYLIYORUM yaz')
+        if st.form_submit_button("Sayımı tamamla ve stokları güncelle"):
+            if not checked or phrase.strip() != "SAYIMI ONAYLIYORUM":
+                st.error("İki onay koşulunu da tamamlayın.")
+            else:
+                try:
+                    result = sb.rpc("koza_count_apply", {"p_session": sid}).execute()
+                    st.session_state["notice"] = f"Sayım tamamlandı. Değişen stok kaydı: {result.data}. Trendyol'a veri gönderilmedi."
+                    st.rerun()
+                except Exception:
+                    st.error("Sayım uygulanamadı veya sonuç doğrulanamadı. Sayfayı yenileyip sayım durumunu kontrol edin. Eksik veya değişen kayıt varsa veritabanı güncellemeyi tamamen engeller.")
+
+
 def main():
     try:
         sb = get_supabase()
@@ -558,7 +759,7 @@ def main():
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi",
-                            "Stok Yönetimi", "Excel Aktarımı", "Trendyol"], horizontal=True, label_visibility="collapsed")
+                            "Stok Yönetimi", "Excel Aktarımı", "Depo Sayımı", "Trendyol"], horizontal=True, label_visibility="collapsed")
     low = df[df["stock"].fillna(0) <= df["min_stock"].fillna(2)]
 
     if page == "Genel Bakış":
@@ -653,6 +854,9 @@ def main():
                             save_change(sb, item, {"stock": target}, f"Stok güncellendi: {current} → {target} adet.")
                         except ValueError as exc:
                             st.error(str(exc))
+
+    elif page == "Depo Sayımı":
+        count_page(sb, rows)
 
     elif page == "Trendyol":
         trendyol_page(rows)
