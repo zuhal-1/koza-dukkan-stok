@@ -28,6 +28,7 @@ def get_df(c):
 
 def import_excel(file, c):
     df = pd.read_excel(file, sheet_name='Program_Yukleme', dtype=str)
+    df.columns = df.columns.astype(str).str.replace('\xa0', ' ', regex=False).str.strip()
     aliases = {
         'sku':['İç SKU','SKU','Stok Kodu'], 'barcode':['Orijinal Barkod / GTIN','Barkod'],
         'name':['Ürün Adı','Ürün adı','Urun Adi'], 'variant':['Renk / Varyant','Varyant'],
