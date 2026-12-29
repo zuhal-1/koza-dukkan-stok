@@ -1,6 +1,11 @@
 import io
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+import base64
+import json
+from urllib.parse import urlencode
+from urllib.request import Request, build_opener, HTTPRedirectHandler
+from urllib.error import HTTPError, URLError
 from decimal import Decimal, InvalidOperation
 
 import pandas as pd
@@ -337,6 +342,207 @@ def product_form(sb, rows, original=None):
             st.error("Kayıt yapılamadı veya doğrulanamadı. Ürün listesini kontrol edin.")
 
 
+
+# Trendyol V2: yalnızca GET. API anahtarları hiçbir zaman ekrana yazılmaz.
+def trendyol_config():
+    try:
+        seller = str(st.secrets["TRENDYOL_SELLER_ID"]).strip()
+        key = str(st.secrets["TRENDYOL_API_KEY"]).strip()
+        secret = str(st.secrets["TRENDYOL_API_SECRET"]).strip()
+    except Exception:
+        raise ValueError("Streamlit Secrets bölümünde TRENDYOL_SELLER_ID, TRENDYOL_API_KEY ve TRENDYOL_API_SECRET eksik.")
+    if not seller.isdigit() or not key or not secret:
+        raise ValueError("Trendyol Satıcı ID veya API bilgileri geçersiz görünüyor.")
+    return seller, key, secret
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def trendyol_get(kind, params):
+    seller, key, secret = trendyol_config()
+    paths = {
+        "products": f"/integration/product/sellers/{seller}/products/approved",
+        "orders": f"/integration/order/sellers/{seller}/v2/orders",
+    }
+    token = base64.b64encode(f"{key}:{secret}".encode("utf-8")).decode("ascii")
+    url = "https://apigw.trendyol.com" + paths[kind] + "?" + urlencode(params)
+    req = Request(url, method="GET", headers={
+        "Authorization": "Basic " + token,
+        "User-Agent": f"{seller} - SelfIntegration",
+        "Accept": "application/json",
+    })
+    try:
+        with build_opener(NoRedirect()).open(req, timeout=25) as response:
+            data = json.load(response)
+        if not isinstance(data, dict) or not isinstance(data.get("content"), list):
+            raise ValueError("Trendyol beklenen liste biçiminde yanıt vermedi.")
+        return data
+    except HTTPError as exc:
+        code = exc.code
+        if code == 401:
+            message = "API key, API secret veya Satıcı ID bilgileri kabul edilmedi."
+        elif code == 403:
+            message = "Trendyol erişim izni vermedi. Entegrasyon yetkilerini kontrol edin."
+        elif code == 429:
+            message = "İstek sınırı aşıldı. Bir süre bekleyip tekrar deneyin."
+        elif code == 400:
+            message = "İstek parametreleri kabul edilmedi."
+        else:
+            message = "Trendyol servisi isteği tamamlayamadı."
+        raise ValueError(f"HTTP {code}: {message}") from None
+    except (URLError, TimeoutError, OSError):
+        raise ValueError("Trendyol bağlantısı kurulamadı veya zaman aşımına uğradı.") from None
+    except json.JSONDecodeError:
+        raise ValueError("Trendyol geçerli JSON yanıtı döndürmedi.") from None
+
+
+def trendyol_product_rows(data):
+    result = []
+    for content in data["content"]:
+        for variant in content.get("variants") or []:
+            stock = variant.get("stock") or {}
+            price = variant.get("price") or {}
+            result.append({
+                "Barkod": text(variant.get("barcode")),
+                "Trendyol ürün adı": text(content.get("title")),
+                "Trendyol stok": stock.get("quantity"),
+                "Trendyol satış fiyatı": price.get("salePrice"),
+                "Komisyon (%)": variant.get("commission"),
+                "Trendyol stok kodu": text(variant.get("stockCode")),
+            })
+    return result
+
+
+def trendyol_order_rows(data):
+    # Alıcı adı, adres, telefon, e-posta, kimlik vb. alınan yanıttan
+    # ekrana veya oturum belleğine aktarılmaz.
+    result = []
+    for package in data["content"]:
+        for line in package.get("lines") or []:
+            result.append({
+                "Sipariş no": text(package.get("orderNumber")),
+                "Paket durumu": text(package.get("shipmentPackageStatus") or package.get("status")),
+                "Barkod": text(line.get("barcode")),
+                "Ürün adı": text(line.get("productName")),
+                "Adet": line.get("quantity"),
+                "Satır durumu": text(line.get("orderLineItemStatusName")),
+            })
+    return result
+
+
+def match_trendyol(rows, entries, barcode_field="Barkod"):
+    local = {}
+    for r in rows:
+        local.setdefault(normalized_barcode(r.get("barcode")), []).append(r)
+    result = []
+    for entry in entries:
+        code = normalized_barcode(entry.get(barcode_field))
+        candidates = local.get(code, []) if code else []
+        match = candidates[0] if len(candidates) == 1 else None
+        result.append({
+            **entry,
+            "Eşleşme": "Eşleşti" if match else ("Birden fazla SKU" if candidates else "Bulunamadı"),
+            "İç SKU": match["sku"] if match else "",
+            "Merkez stok": match.get("stock") if match else None,
+        })
+    return result
+
+
+def trendyol_page(rows):
+    st.subheader("Trendyol bağlantı testi")
+    st.info("Sadece okuma modu. Bu bölüm hiçbir siparişi işleme almaz; Trendyol veya merkez stok ve fiyatları değiştirmez.")
+    try:
+        trendyol_config()
+        st.caption("Trendyol bağlantı bilgileri tanımlı. Bağlantıyı aşağıdaki butonlarla test edin.")
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+
+    st.subheader("1. İki ürün ile barkod eşleştirme")
+    by_sku = {row["sku"]: row for row in rows}
+    options = [sku for sku, row in by_sku.items() if text(row.get("barcode"))]
+    selected = st.multiselect(
+        "Merkez depodan en fazla iki ürün seç", options,
+        max_selections=2,
+        format_func=lambda sku: f"{by_sku[sku]['name']} | {by_sku[sku]['barcode']} | {sku}",
+        key="ty_test_skus",
+    )
+    if st.button("Seçili ürünleri Trendyol'da sorgula", disabled=not selected):
+        st.session_state.pop("ty_products", None)
+        try:
+            results = []
+            for sku in selected:
+                row = by_sku[sku]
+                barcode = normalized_barcode(row.get("barcode"))
+                data = trendyol_get("products", {"barcode": barcode, "page": 0, "size": 20})
+                matches = [entry for entry in trendyol_product_rows(data) if normalized_barcode(entry["Barkod"]) == barcode]
+                if matches:
+                    for match in matches:
+                        results.append({**match, "İç SKU": sku, "Merkez stok": row.get("stock"),
+                                        "Sonuç": "Barkod eşleşti"})
+                else:
+                    results.append({"Barkod": barcode, "İç SKU": sku, "Merkez stok": row.get("stock"),
+                                    "Sonuç": "Onaylı Trendyol ürünlerinde bulunamadı"})
+            st.session_state["ty_products"] = results
+            st.success("Ürün API bağlantısı başarılı.")
+        except ValueError as exc:
+            st.error(str(exc))
+        except Exception:
+            st.error("Ürün yanıtı işlenemedi. Hiçbir kayıt değiştirilmedi.")
+    if "ty_products" in st.session_state:
+        st.dataframe(pd.DataFrame(st.session_state["ty_products"]), hide_index=True, use_container_width=True)
+
+    st.subheader("2. Onaylı ürünlerden örnek liste")
+    if st.button("İlk 10 Trendyol ürün kaydını getir"):
+        st.session_state.pop("ty_sample", None)
+        try:
+            data = trendyol_get("products", {"page": 0, "size": 10})
+            st.session_state["ty_sample"] = (data.get("totalElements"), match_trendyol(rows, trendyol_product_rows(data)))
+            st.success("Ürün API bağlantısı başarılı.")
+        except ValueError as exc:
+            st.error(str(exc))
+        except Exception:
+            st.error("Ürün yanıtı işlenemedi.")
+    if "ty_sample" in st.session_state:
+        total, sample = st.session_state["ty_sample"]
+        if isinstance(total, int):
+            st.caption(f"Toplam onaylı ürün kaydı bildirimi: {total}")
+        if sample:
+            st.dataframe(pd.DataFrame(sample), hide_index=True, use_container_width=True)
+        else:
+            st.info("İlk sayfada ürün bulunamadı.")
+
+    st.subheader("3. Sipariş bağlantısını test et")
+    st.caption("Son 7 günün ilk 20 paketi. Bu bir önizlemedir; eksiksiz sipariş listesi değildir.")
+    if st.button("Son 7 günün siparişlerini örnekle"):
+        st.session_state.pop("ty_orders", None)
+        try:
+            end = datetime.now(timezone.utc)
+            start = end - timedelta(days=7)
+            data = trendyol_get("orders", {
+                "startDate": int(start.timestamp() * 1000),
+                "endDate": int(end.timestamp() * 1000),
+                "page": 0, "size": 20
+            })
+            st.session_state["ty_orders"] = (data.get("totalElements"), len(data["content"]),
+                                             match_trendyol(rows, trendyol_order_rows(data)))
+            st.success("Sipariş API bağlantısı başarılı.")
+        except ValueError as exc:
+            st.error(str(exc))
+        except Exception:
+            st.error("Sipariş yanıtı işlenemedi.")
+    if "ty_orders" in st.session_state:
+        total, count, orders = st.session_state["ty_orders"]
+        st.caption(f"Getirilen paket: {count}" + (f" / Toplam {total}" if isinstance(total, int) else ""))
+        if orders:
+            st.dataframe(pd.DataFrame(orders), hide_index=True, use_container_width=True)
+        else:
+            st.info("Sorgulanan sayfada sipariş satırı bulunamadı.")
+
+
 def main():
     try:
         sb = get_supabase()
@@ -352,7 +558,7 @@ def main():
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi",
-                            "Stok Yönetimi", "Excel Aktarımı"], horizontal=True, label_visibility="collapsed")
+                            "Stok Yönetimi", "Excel Aktarımı", "Trendyol"], horizontal=True, label_visibility="collapsed")
     low = df[df["stock"].fillna(0) <= df["min_stock"].fillna(2)]
 
     if page == "Genel Bakış":
@@ -447,6 +653,9 @@ def main():
                             save_change(sb, item, {"stock": target}, f"Stok güncellendi: {current} → {target} adet.")
                         except ValueError as exc:
                             st.error(str(exc))
+
+    elif page == "Trendyol":
+        trendyol_page(rows)
 
     elif page == "Excel Aktarımı":
         st.write("Program_Yukleme sayfası bulunan .xlsx dosyasını yükleyin.")
