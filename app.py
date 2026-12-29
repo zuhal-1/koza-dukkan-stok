@@ -1707,6 +1707,151 @@ def profit_page(rows):
 
 
 
+STOCK_ACTORS = {"zuhal":"Zühal","murat":"Murat"}
+STOCK_SOURCES = {
+    "manual_in":"Manuel stok girişi","manual_out":"Manuel stok çıkışı",
+    "manual_adjust":"Manuel stok düzeltme","stock":"Stok Yönetimi",
+    "purchase":"Mal Alımı","count":"Depo Sayımı","excel":"Excel Aktarımı",
+    "product":"Ürün Yönetimi"
+}
+STOCK_WRITE_PAGES = {
+    "Stok Yönetimi":"stock","Mal Alımı":"purchase","Depo Sayımı":"count",
+    "Excel Aktarımı":"excel","Ürün Yönetimi":"product"
+}
+
+
+@st.cache_resource
+def get_stock_audit_client(actor,source):
+    """Separate immutable client options per actor and write source."""
+    from supabase.lib.client_options import ClientOptions
+    if actor not in STOCK_ACTORS or source not in STOCK_SOURCES:
+        raise ValueError("İşlem yapan kişi veya işlem kaynağı tanımlı değil.")
+    return create_client(st.secrets["SUPABASE_URL"],st.secrets["SUPABASE_SECRET_KEY"],
+                         options=ClientOptions(headers={"x-koza-actor":actor,
+                                                        "x-koza-stock-source":source},
+                                               auto_refresh_token=False,persist_session=False))
+
+
+def stock_audit_client(actor,source):
+    """Verify that PostgREST sees the headers before permitting a stock write."""
+    client=get_stock_audit_client(actor,source)
+    checked=st.session_state.setdefault("stock_audit_verified",set())
+    key=(actor,source)
+    if key not in checked:
+        result=client.rpc("koza_stock_audit_context").execute().data
+        if isinstance(result,list) and len(result)==1:
+            result=result[0]
+        if not isinstance(result,dict) or result.get("actor")!=STOCK_ACTORS[actor] or result.get("source")!=STOCK_SOURCES[source]:
+            raise ValueError("İşlem yapan kişi doğrulanamadı.")
+        checked.add(key)
+    return client
+
+
+def stock_movement_frame(records):
+    data=[]
+    for r in records:
+        stamp=pd.to_datetime(r.get("created_at"),utc=True,errors="coerce")
+        local=stamp.tz_convert("Europe/Istanbul").strftime("%d.%m.%Y %H:%M:%S") if not pd.isna(stamp) else "—"
+        data.append({"Tarih / Saat":local,"İşlem Yapan":r.get("actor") or "Bilinmiyor",
+                     "Ürün Adı":r.get("product_name"),"Barkod":r.get("barcode"),"SKU":r.get("sku"),
+                     "İşlem":r.get("operation"),"Kaynak":r.get("source"),
+                     "Önceki Stok":r.get("stock_before"),"Değişim":r.get("quantity_change"),
+                     "Yeni Stok":r.get("stock_after")})
+    return pd.DataFrame(data)
+
+
+def stock_movement_table(records):
+    if not records:
+        st.info("Henüz bu seçime ait stok hareketi bulunmuyor.")
+        return
+    st.dataframe(stock_movement_frame(records),hide_index=True,use_container_width=True,
+                 column_config={
+                     "Değişim":st.column_config.NumberColumn("Değişim",format="%+d"),
+                     "Önceki Stok":st.column_config.NumberColumn(format="%d"),
+                     "Yeni Stok":st.column_config.NumberColumn(format="%d")
+                 })
+
+
+def product_stock_movements(sb,product):
+    with st.expander("Ürünün stok hareketleri",expanded=False):
+        try:
+            rows=sb.table("koza_stock_movements").select("*").eq("sku",product["sku"]).order("created_at",desc=True).order("id",desc=True).limit(200).execute().data
+        except Exception:
+            st.warning("Stok hareketleri okunamadı. Ürün ve alış geçmişi korunuyor.")
+            return
+        st.caption("Kurulumdan itibaren son 200 hareket; daha fazlası Stok Hareketleri menüsünde.")
+        stock_movement_table(rows)
+
+
+def stock_movements_page(sb,products):
+    st.subheader("Stok Hareketleri")
+    st.caption("Kurulumdan sonra değişen stoklar burada görünür. Kim bilgisi, işlem öncesi seçilen kullanıcıdır.")
+    local_now=datetime.now(timezone(timedelta(hours=3))).date()
+    a,b=st.columns(2)
+    start=a.date_input("Başlangıç tarihi", value=local_now-timedelta(days=30),format="DD.MM.YYYY",key="movement_start")
+    end=b.date_input("Bitiş tarihi",value=local_now,format="DD.MM.YYYY",key="movement_end")
+    if start is None or end is None or start>end:
+        st.warning("Geçerli başlangıç ve bitiş tarihi seç.")
+        return
+    a,b=st.columns(2)
+    actor=a.selectbox("İşlem yapan",["Tümü","Zühal","Murat","Bilinmiyor"],key="movement_actor")
+    source=b.selectbox("İşlem kaynağı",["Tümü",*STOCK_SOURCES.values(),"Veritabanı / diğer"],key="movement_source")
+    search=st.text_input("Ürün adı, barkod veya SKU ara",key="movement_product_search").strip()
+    matching=find_products(products,search) if search else []
+    sku=None
+    exact_known=False
+    if search:
+        ids={r["sku"]:r for r in matching}
+        exact=[r for r in matching if r["sku"].casefold()==search.casefold() or normalized_barcode(r.get("barcode"))==normalized_barcode(search)]
+        if len(exact)==1:
+            sku=exact[0]["sku"]
+        elif ids:
+            sku=st.selectbox("Ürün seç",list(ids),format_func=lambda x:f"{ids[x]['name']} | {ids[x]['barcode']} | {x}",key="movement_pick_"+search)
+        else:
+            exact_known=True
+    tz=timezone(timedelta(hours=3))
+    begin=datetime.combine(start,datetime.min.time(),tzinfo=tz).isoformat()
+    finish=datetime.combine(end+timedelta(days=1),datetime.min.time(),tzinfo=tz).isoformat()
+    try:
+        # Filters are applied before limiting results. No destructive operations.
+        rows=[]
+        offset=0
+        limit=2000
+        while offset<limit:
+            q=sb.table("koza_stock_movements").select("*").gte("created_at",begin).lt("created_at",finish)
+            if actor!="Tümü":
+                q=q.eq("actor",actor)
+            if source!="Tümü":
+                q=q.eq("source",source)
+            if sku:
+                q=q.eq("sku",sku)
+            elif exact_known:
+                # An old/deleted SKU or barcode is still searchable by exact value.
+                if re.fullmatch(r"KD-\d+",search,re.IGNORECASE):
+                    q=q.eq("sku",search.upper())
+                else:
+                    q=q.eq("barcode",normalized_barcode(search))
+            page=q.order("created_at",desc=True).order("id",desc=True).range(offset,offset+499).execute().data
+            rows.extend(page)
+            if len(page)<500:
+                break
+            offset+=500
+    except Exception:
+        st.error("Stok hareketleri açılamadı. SQL kurulumunu veya bağlantıyı kontrol et.")
+        return
+    if len(rows)>=limit:
+        st.warning("Son 2.000 hareket gösteriliyor. Daha eski hareketler için tarih aralığını daralt.")
+    a,b,c=st.columns(3)
+    a.metric("Hareket sayısı",len(rows))
+    b.metric("Toplam giriş",sum(max(int(r["quantity_change"]),0) for r in rows))
+    c.metric("Toplam çıkış",sum(max(-int(r["quantity_change"]),0) for r in rows))
+    stock_movement_table(rows)
+    if rows:
+        st.download_button("Gösterilen stok hareketlerini CSV indir",
+                           stock_movement_frame(rows).to_csv(index=False).encode("utf-8-sig"),
+                           "koza_stok_hareketleri.csv",mime="text/csv")
+
+
 def main():
     try:
         sb = get_supabase()
@@ -1722,7 +1867,20 @@ def main():
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Kâr Hesaplama",
-                            "Stok Yönetimi", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Trendyol"], horizontal=True, label_visibility="collapsed")
+                            "Stok Yönetimi", "Stok Hareketleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Trendyol"], horizontal=True, label_visibility="collapsed")
+    actor=st.sidebar.selectbox("İşlem yapan kişi",["","zuhal","murat"],
+                               format_func=lambda k:STOCK_ACTORS.get(k,"Kişi seç"),
+                               key="koza_stock_actor")
+    st.sidebar.caption("Stok işlemleri seçilen kişiyle kayıt altına alınır.")
+    if page in STOCK_WRITE_PAGES:
+        if not actor:
+            st.warning("Stokla ilgili işlemlere devam etmek için soldan işlem yapan kişiyi seç.")
+            return
+        try:
+            sb=stock_audit_client(actor,STOCK_WRITE_PAGES[page])
+        except Exception:
+            st.error("İşlem yapan kişi doğrulanamadı. Stok Hareketleri SQL kurulumunu kontrol et. Stok değişikliği yapılmadı.")
+            return
     low = df[df["stock"].fillna(0) <= df["min_stock"].fillna(2)]
 
     if page == "Genel Bakış":
@@ -1752,6 +1910,7 @@ def main():
             st.write(f"Marka: {text(selected.get('brand')) or '—'} · Kategori: {text(selected.get('category')) or '—'}")
             st.write(f"Merkez stok: {selected.get('stock', 0)} · Minimum stok: {selected.get('min_stock', 2)}")
             product_purchase_history(sb, selected)
+            product_stock_movements(sb, selected)
         st.download_button("Tüm ürünleri Excel indir", excel_bytes(df), "koza_urun_listesi.xlsx",
                            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
         st.download_button("Tüm ürünleri CSV indir", df.rename(columns=LABELS).to_csv(index=False).encode("utf-8-sig"),
@@ -1821,9 +1980,18 @@ def main():
                             if not confirm:
                                 raise ValueError("İşlemi onaylayın.")
                             target = int(qty) if operation == "Stok düzeltme" else stock_after(current, int(qty), operation)
-                            save_change(sb, item, {"stock": target}, f"Stok güncellendi: {current} → {target} adet.")
+                            movement_source={"Stok girişi":"manual_in","Stok çıkışı":"manual_out","Stok düzeltme":"manual_adjust"}[operation]
+                            try:
+                                movement_client=stock_audit_client(actor,movement_source)
+                            except Exception:
+                                st.error("İşlem yapan kişi doğrulanamadı; stok değiştirilmedi.")
+                                return
+                            save_change(movement_client, item, {"stock": target}, f"Stok güncellendi: {current} → {target} adet.")
                         except ValueError as exc:
                             st.error(str(exc))
+
+    elif page == "Stok Hareketleri":
+        stock_movements_page(sb, rows)
 
     elif page == "Mal Alımı":
         purchase_page(sb, rows)
