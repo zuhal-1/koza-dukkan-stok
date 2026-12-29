@@ -32,7 +32,7 @@ def import_excel(file, c):
     aliases = {
         'sku':['İç SKU','SKU','Stok Kodu'], 'barcode':['Orijinal Barkod / GTIN','Barkod'],
         'name':['Ürün Adı','Ürün adı','Urun Adi'], 'variant':['Renk / Varyant','Varyant'],
-        'brand':['Marka'], 'category':['Kategori'], 'stock':['Merkez Stok','Adet','Depo Stoğu','Depo Stogu'],
+        'brand':['Marka'], 'category':['Kategori'], 'stock':['Merkez Stok','Stok','Adet','Depo Stoğu','Depo Stogu'],
         'cost':['Alış Fiyatı','Ürünün alış fiyatı','Alis Fiyati'], 'vat':['KDV (%)','KDV'],
         'trendyol':['Trendyol Fiyatı','Trendyol satış fiyatı','Trendyol Fiyati'],
         'hepsiburada':['Hepsiburada Fiyatı','Hepsiburada satış fiyatı'], 'n11':['N11 Fiyatı','N11 satış fiyatı'],
