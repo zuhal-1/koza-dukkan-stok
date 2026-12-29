@@ -127,24 +127,24 @@ def decode_barcode_photo(photo_bytes):
     ))
 
 
-def stock_photo_input():
-    if st.checkbox("📷 Telefon kamerasıyla barkod okut", key="stock_camera_enabled"):
+def stock_photo_input(prefix="stock"):
+    if st.checkbox("📷 Telefon kamerasıyla barkod okut", key=f"{prefix}_camera_enabled"):
         st.caption("Barkodu kadraja sığdır, net göründüğünde fotoğraf çek. Kamera izni istenirse izin ver.")
-        photo = st.camera_input("Barkod fotoğrafı", key="stock_camera_photo")
+        photo = st.camera_input("Barkod fotoğrafı", key=f"{prefix}_camera_photo")
         if photo is None:
-            st.session_state.pop("stock_camera_digest", None)
-            st.session_state.pop("stock_camera_result", None)
+            st.session_state.pop(f"{prefix}_camera_digest", None)
+            st.session_state.pop(f"{prefix}_camera_result", None)
         else:
             photo_bytes = photo.getvalue()
             digest = hashlib.sha256(photo_bytes).hexdigest()
-            if st.session_state.get("stock_camera_digest") != digest:
-                st.session_state["stock_camera_digest"] = digest
+            if st.session_state.get(f"{prefix}_camera_digest") != digest:
+                st.session_state[f"{prefix}_camera_digest"] = digest
                 # Clear a previous product so an unreadable photo cannot select stale stock.
-                st.session_state["stock_barcode"] = ""
+                st.session_state[f"{prefix}_barcode"] = ""
                 try:
                     codes = decode_barcode_photo(photo_bytes)
                     if len(codes) == 1:
-                        st.session_state["stock_barcode"] = codes[0]
+                        st.session_state[f"{prefix}_barcode"] = codes[0]
                         result = ("success", "Barkod okundu: " + codes[0])
                     elif len(codes) > 1:
                         result = ("warning", "Birden fazla barkod bulundu. Yalnızca ürün barkodunu kadraja alıp yeniden çek veya barkodu elle gir.")
@@ -154,16 +154,16 @@ def stock_photo_input():
                     result = ("warning", "Kamera okuyucu paketi henüz kurulmamış. Manuel barkod girişi kullanılabilir.")
                 except Exception:
                     result = ("warning", "Fotoğraf işlenemedi. Yeni fotoğraf çek veya barkodu elle gir.")
-                st.session_state["stock_camera_result"] = result
-            status = st.session_state.get("stock_camera_result")
+                st.session_state[f"{prefix}_camera_result"] = result
+            status = st.session_state.get(f"{prefix}_camera_result")
             if status:
                 (st.success if status[0] == "success" else st.warning)(status[1])
     else:
-        st.session_state.pop("stock_camera_digest", None)
-        st.session_state.pop("stock_camera_result", None)
+        st.session_state.pop(f"{prefix}_camera_digest", None)
+        st.session_state.pop(f"{prefix}_camera_result", None)
 
 
-def stock_camera_input():
+def stock_camera_input(prefix="stock"):
     # The live component only fills the barkod widget. Stock changes remain in the existing confirmed form.
     try:
         from streamlit.components import v2
@@ -173,15 +173,15 @@ def stock_camera_input():
             css=".koza-live {font: inherit; color: var(--st-text-color); display:grid; gap:.55rem;}\n.actions {display:flex; gap:.5rem; flex-wrap:wrap;}\nbutton {padding:.65rem 1rem; border:1px solid var(--st-primary-color); border-radius:.55rem; font:inherit; cursor:pointer;}\n#start {background:var(--st-primary-color); color:white;} #stop {background:transparent; color:inherit;}\nbutton:disabled {opacity:.45;cursor:default;}\n#preview {width:100%; max-width:640px; position:relative;background:#151515;overflow:hidden;border-radius:.65rem;}\n#preview[hidden] {display:none} video {width:100%; max-height:48vh; display:block; object-fit:contain;}\n.scanline {position:absolute;top:50%;left:10%;right:10%;height:2px;background:#34d399;pointer-events:none;}\n#status {font-size:.9rem; line-height:1.4; overflow-wrap:anywhere;}",
             js="export default function({parentElement, setTriggerValue}) {\n  const start = parentElement.querySelector(\"#start\");\n  const stop = parentElement.querySelector(\"#stop\");\n  const preview = parentElement.querySelector(\"#preview\");\n  const video = parentElement.querySelector(\"#video\");\n  const status = parentElement.querySelector(\"#status\");\n  let stream = null, controls = null, timer = null, watchdog = null;\n  let generation = 0, active = false;\n  let libraryPromise = null;\n\n  function stopTracks(value) {\n    if (value && value.getTracks) value.getTracks().forEach(t => t.stop());\n  }\n  function stopScan(message) {\n    generation += 1;\n    active = false;\n    clearTimeout(timer); clearTimeout(watchdog);\n    if (controls) {\n      try { Promise.resolve(controls.stop()).catch(()=>{}); } catch (_) {}\n      controls = null;\n    }\n    stopTracks(stream); stopTracks(video.srcObject);\n    stream = null; video.srcObject = null;\n    preview.hidden = true; start.disabled = false; stop.disabled = true;\n    if (message) status.textContent = message;\n  }\n  function loadLibrary() {\n    if (window.ZXingBrowser?.BrowserMultiFormatReader) return Promise.resolve(window.ZXingBrowser);\n    if (libraryPromise) return libraryPromise;\n    libraryPromise = new Promise((resolve, reject) => {\n      const script = document.createElement(\"script\");\n      let settled = false;\n      const finish = (error) => {\n        if (settled) return;\n        settled = true; clearTimeout(timeout);\n        if (error) { script.remove(); reject(error); }\n        else resolve(window.ZXingBrowser);\n      };\n      const timeout = setTimeout(()=>finish(new Error(\"library_timeout\")), 12000);\n      script.src = \"https://unpkg.com/@zxing/browser@0.1.5/umd/zxing-browser.min.js\";\n      script.async = true;\n      script.onload = () => window.ZXingBrowser?.BrowserMultiFormatReader\n        ? finish(null) : finish(new Error(\"library_missing\"));\n      script.onerror = () => finish(new Error(\"library_error\"));\n      document.head.appendChild(script);\n    }).catch(error => { libraryPromise = null; throw error; });\n    return libraryPromise;\n  }\n  function accept(code, token) {\n    const clean = String(code || \"\").trim();\n    if (!active || token !== generation || !clean || clean.length > 256) return;\n    stopScan(\"Barkod okundu: \" + clean);\n    setTriggerValue(\"barcode\", clean);\n  }\n  async function scanZXing(token) {\n    const library = await loadLibrary();\n    if (!active || token !== generation || !stream) return;\n    const reader = new library.BrowserMultiFormatReader();\n    const returned = await reader.decodeFromStream(stream, video, (result, _err, ctrl) => {\n      if (!active || token !== generation) {\n        try { Promise.resolve(ctrl.stop()).catch(()=>{}); } catch (_) {}\n        return;\n      }\n      if (result) accept(result.getText(), token);\n    });\n    if (!active || token !== generation) {\n      try { await returned.stop(); } catch (_) {}\n    } else controls = returned;\n  }\n  function scanNative(detector, token) {\n    if (!active || token !== generation) return;\n    timer = setTimeout(async () => {\n      if (!active || token !== generation) return;\n      try {\n        if (video.readyState >= 2) {\n          const results = await detector.detect(video);\n          if (!active || token !== generation) return;\n          const codes = [...new Set(results.map(x => x.rawValue).filter(Boolean))];\n          if (codes.length === 1) { accept(codes[0], token); return; }\n          if (codes.length > 1) status.textContent = \"Kadrajda birden fazla barkod var. Tek ürünü göster.\";\n          else status.textContent = \"Barkod çizgilerini yeşil çizgide netleştir.\";\n        }\n        scanNative(detector, token);\n      } catch (_) {\n        try { await scanZXing(token); }\n        catch (_) { if (active && token === generation) stopScan(\"Canlı tarayıcı yüklenemedi. Fotoğraf veya manuel giriş kullan.\"); }\n      }\n    }, 150);\n  }\n  start.onclick = async () => {\n    if (active) return;\n    const token = ++generation; active = true;\n    start.disabled = true; stop.disabled = false; preview.hidden = false;\n    status.textContent = \"Kamera izni bekleniyor…\";\n    try {\n      if (!navigator.mediaDevices?.getUserMedia) throw new Error(\"camera_unsupported\");\n      const opened = await navigator.mediaDevices.getUserMedia({\n        audio: false,\n        video: {facingMode: {ideal:\"environment\"}, width:{ideal:1920}, height:{ideal:1080}}\n      });\n      if (!active || token !== generation) {stopTracks(opened);return;}\n      stream = opened; video.srcObject = stream; video.muted = true;\n      await video.play();\n      if (!active || token !== generation) {stopTracks(opened);return;}\n      status.textContent = \"Barkodu yeşil çizgiye getir; fotoğraf çekmene gerek yok.\";\n      watchdog=setTimeout(()=>{if(active && token === generation)stopScan(\"Barkod bulunamadı. Tekrar açabilir veya fotoğraf seçeneğini kullanabilirsin.\");},60000);\n      if (\"BarcodeDetector\" in window) {\n        try {\n          const formats = await window.BarcodeDetector.getSupportedFormats();\n          const allowed = [\"ean_13\",\"ean_8\",\"upc_a\",\"upc_e\",\"code_128\",\"code_39\",\"code_93\",\"itf\",\"codabar\"];\n          const supported=allowed.filter(x=>formats.includes(x));\n          if (supported.length) { scanNative(new window.BarcodeDetector({formats:supported}),token); return; }\n        } catch (_) {}\n      }\n      await scanZXing(token);\n    } catch (error) {\n      if (!active || token !== generation) return;\n      const name=error?.name;\n      stopScan(name===\"NotAllowedError\" ? \"Kamera izni reddedildi. Safari/Chrome ayarından izin ver.\" :\n        name===\"NotFoundError\" ? \"Kamera bulunamadı. Fotoğraf veya manuel giriş kullan.\" :\n        \"Kamera ya da okuyucu başlatılamadı. Fotoğraf veya manuel giriş kullan.\");\n    }\n  };\n  stop.onclick = () => stopScan(\"Kamera kapatıldı.\");\n  const hide = () => { if (document.hidden) stopScan(\"Kamera kapatıldı.\"); };\n  document.addEventListener(\"visibilitychange\", hide);\n  return () => {\n    document.removeEventListener(\"visibilitychange\",hide);\n    stopScan(); start.onclick=null; stop.onclick=null;\n  };\n}",
         )
-        result = scanner(key="koza_live_scanner", on_barcode_change=lambda: None)
+        result = scanner(key=f"koza_live_scanner_{prefix}", on_barcode_change=lambda: None)
         scanned = getattr(result, "barcode", None)
         if isinstance(scanned, str) and scanned.strip():
-            st.session_state["stock_barcode"] = normalized_barcode(scanned)
+            st.session_state[f"{prefix}_barcode"] = normalized_barcode(scanned)
         with st.expander("Fotoğrafla barkod okuma (alternatif)"):
-            stock_photo_input()
+            stock_photo_input(prefix)
     except Exception:
         st.caption("Canlı kamera bu sürümde kullanılamıyor. Fotoğraf veya manuel girişle devam edebilirsin.")
-        stock_photo_input()
+        stock_photo_input(prefix)
 
 
 def defaults():
@@ -371,7 +371,7 @@ def product_form(sb, rows, original=None):
         brand = st.text_input("Marka", value=text(item.get("brand"))).strip()
         category = st.text_input("Kategori", value=text(item.get("category"))).strip()
         variant = st.text_input("Varyant", value=text(item.get("variant"))).strip()
-        cost = st.text_input("Alış fiyatı (TL)", value=format_number(item.get("cost"), 3))
+        cost = st.text_input("Alış fiyatı (KDV dahil TL)", value=format_number(item.get("cost"), 3))
         vat = st.text_input("KDV (%)", value=format_number(item.get("vat"), 2))
         minimum = st.number_input("Minimum stok", min_value=0, max_value=INT_MAX,
                                   value=int(item.get("min_stock") or 0), step=1)
@@ -981,6 +981,293 @@ def count_v2_page(sb, rows):
                     st.error("Sayım uygulanamadı veya sonuç doğrulanamadı. Değişen kayıtları kontrol edin; SQL eksik/stok değişen sayımın uygulanmasını engeller.")
 
 
+# Mal alımı: KDV dahil birim fiyat ve işlemsel ağırlıklı ortalama.
+PURCHASE_INVOICES = "koza_purchase_invoices"
+PURCHASE_LINES = "koza_purchase_lines"
+PURCHASE_BUCKET = "koza-purchase-invoices"
+PURCHASE_HEADER = "id,supplier,invoice_no,invoice_date,note,gross_total,created_at,document_path,document_name,document_mime"
+
+
+def purchase_decimal(value):
+    return Decimal(str(value))
+
+
+def purchase_money(value, places=2):
+    return f"{purchase_decimal(value):.{places}f}".replace(".", ",") + " TL"
+
+
+def purchase_preview(lines, rows):
+    by_sku = {r["sku"]: r for r in rows}
+    groups = {}
+    total = Decimal("0")
+    zero = False
+    for line in lines:
+        row = by_sku.get(line["sku"])
+        if not row or line["barcode"] != row.get("barcode") or row.get("vat") is None or purchase_decimal(line["vat"]) != purchase_decimal(row["vat"]):
+            raise ValueError("Bir ürünün barkodu veya KDV bilgisi değişmiş. İlgili satırı kaldırıp yeniden ekleyin.")
+        qty = int(line["quantity"])
+        unit = purchase_decimal(line["unit_gross"])
+        zero = zero or unit == 0
+        total += (qty * unit).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        group = groups.setdefault(line["sku"], {"row": row, "qty": 0, "value": Decimal("0")})
+        group["qty"] += qty
+        group["value"] += qty * unit
+    preview = []
+    for group in groups.values():
+        row = group["row"]
+        old = int(row.get("stock") or 0)
+        if old < 0 or (old > 0 and row.get("cost") is None):
+            raise ValueError("Mevcut stok veya maliyet eksik. Ürün Yönetimi bölümünden düzeltin.")
+        cost = purchase_decimal(row.get("cost") or 0)
+        new = old + group["qty"]
+        if new > INT_MAX or cost < 0:
+            raise ValueError("Stok veya maliyet sınırı aşılıyor.")
+        zero = zero or (old > 0 and cost == 0)
+        average = ((old * cost + group["value"]) / new).quantize(Decimal("0.001"), rounding=ROUND_HALF_UP)
+        preview.append({"Ürün Adı": row["name"], "Barkod": row["barcode"], "Eski Stok": old,
+                        "Gelen Adet": group["qty"], "Yeni Stok": new,
+                        "Eski Maliyet (KDV Dahil)": float(cost),
+                        "Yeni Ortalama Maliyet (KDV Dahil)": float(average)})
+    return preview, total, zero
+
+
+def purchase_submit(sb):
+    """Retry only the frozen request, so a lost response cannot double stock."""
+    payload = st.session_state["purchase_pending"]
+    try:
+        result = sb.rpc("koza_purchase_receive", payload).execute().data
+        if isinstance(result, list) and len(result) == 1:
+            result = result[0]
+        if not isinstance(result, dict) or str(result.get("id")) != payload["p_id"]:
+            raise RuntimeError("Kayıt yanıtı doğrulanamadı.")
+    except Exception as exc:
+        code = str(getattr(exc, "code", ""))
+        if code == "23505":
+            st.session_state.pop("purchase_pending", None)
+            st.error("Bu tedarikçi, tarih ve fatura numarasıyla kayıt zaten var. Alış Geçmişi'nden kontrol edin; stok ikinci kez eklenmedi.")
+        elif code == "P0001":
+            st.session_state.pop("purchase_pending", None)
+            st.error("Fatura kaydedilmedi. " + str(getattr(exc, "message", "Ürün ve fatura bilgilerini kontrol edin.")))
+        elif code in {"42501", "42P01", "42883", "PGRST202", "22003", "22P02"}:
+            st.session_state.pop("purchase_pending", None)
+            st.error("Fatura kaydedilmedi. Mal Alımı SQL kurulumunu ve veri biçimini kontrol edin.")
+        else:
+            st.error("Kayıt sonucu belirsiz. Aynı faturayı yeniden oluşturmayın; aşağıdaki doğrulama düğmesini kullanın.")
+        return
+    st.session_state.pop("purchase_pending", None)
+    st.session_state.pop("purchase_draft", None)
+    st.session_state.pop("purchase_draft_id", None)
+    st.session_state["purchase_notice"] = "Fatura kaydedildi. Merkez stok ve KDV dahil ortalama alış maliyetleri güncellendi. Fatura belgesini Alış Geçmişi'nde ekleyebilirsin."
+    st.session_state["purchase_last_invoice"] = payload["p_id"]
+    st.session_state["purchase_open_history"] = True
+    st.rerun()
+
+
+def purchase_document(sb, invoice):
+    iid = invoice["id"]
+    path = invoice.get("document_path")
+    bucket = sb.storage.from_(PURCHASE_BUCKET)
+    if path:
+        st.write("Fatura belgesi:", invoice.get("document_name") or "Fatura")
+        if st.button("Fatura belgesini hazırla", key="purchase_download_" + iid):
+            try:
+                st.session_state["purchase_document_ready"] = (iid, bucket.download(path))
+            except Exception:
+                st.error("Fatura belgesi indirilemedi.")
+        ready = st.session_state.get("purchase_document_ready")
+        if ready and ready[0] == iid:
+            st.download_button("Fatura belgesini indir", ready[1], file_name=invoice.get("document_name") or "fatura",
+                               mime=invoice.get("document_mime") or "application/octet-stream", key="purchase_download_file_" + iid)
+        return
+    st.caption("PDF, JPG veya PNG; en fazla 10 MB. Belge eklemek stoğu tekrar artırmaz.")
+    doc = st.file_uploader("Fatura fotoğrafı veya PDF", type=["pdf","jpg","jpeg","png"], key="purchase_file_" + iid)
+    if doc is not None and st.button("Fatura belgesini kaydet", key="purchase_attach_" + iid):
+        data = doc.getvalue()
+        mime, ext = ("application/pdf", "pdf") if data.startswith(b"%PDF-") else (
+            ("image/png", "png") if data.startswith(b"\x89PNG\r\n\x1a\n") else (
+            ("image/jpeg", "jpg") if data.startswith(b"\xff\xd8\xff") else ("", "")))
+        if not mime or not 0 < len(data) <= 10 * 1024 * 1024:
+            st.error("Geçerli PDF, JPG veya PNG dosyası seçin (en fazla 10 MB).")
+            return
+        name = re.sub(r"[^\w.() -]", "_", str(doc.name).split("/")[-1].split("\\")[-1])[:160] or ("fatura." + ext)
+        doc_path = iid + "/" + hashlib.sha256(data).hexdigest() + "." + ext
+        try:
+            # Same content always has the same path; retries are safe.
+            bucket.upload(path=doc_path, file=data, file_options={"content-type":mime,"upsert":"true"})
+            sb.table(PURCHASE_INVOICES).update({"document_path":doc_path,"document_name":name,"document_mime":mime}).eq("id",iid).is_("document_path","null").execute()
+            check = sb.table(PURCHASE_INVOICES).select("document_path").eq("id",iid).execute().data
+            if not check or check[0]["document_path"] != doc_path:
+                st.warning("Bu faturaya başka bir belge eklenmiş olabilir. Geçmişi yenileyin.")
+                return
+            st.session_state["purchase_notice"] = "Fatura belgesi kaydedildi."
+            st.rerun()
+        except Exception:
+            st.error("Belge kaydı doğrulanamadı. Fatura ve stok kaydı etkilenmedi; aynı belgeyi yeniden deneyebilirsin.")
+
+
+def purchase_history(sb):
+    st.subheader("Alış Geçmişi")
+    q = st.text_input("Tedarikçi veya fatura numarası ara", key="purchase_history_search").strip().casefold()
+    try:
+        invoices = sb.table(PURCHASE_INVOICES).select(PURCHASE_HEADER).order("created_at",desc=True).limit(200).execute().data
+    except Exception:
+        st.error("Alış geçmişi açılamadı. Mal Alımı SQL kurulumunu kontrol edin.")
+        return
+    st.caption("Son 200 fatura. Barkodla ürün alış geçmişini de arayabilirsin.")
+    selected_rows = [i for i in invoices if not q or q in (i["supplier"] + " " + i["invoice_no"]).casefold()]
+    if selected_rows:
+        st.dataframe(pd.DataFrame([{"Tedarikçi":i["supplier"],"Fatura No":i["invoice_no"],
+            "Tarih":i["invoice_date"],"KDV Dahil Toplam":float(i["gross_total"]),
+            "Belge":"Var" if i.get("document_path") else "—"} for i in selected_rows]),
+            hide_index=True,use_container_width=True)
+        by_id = {i["id"]:i for i in selected_rows}
+        ids = list(by_id)
+        last = st.session_state.pop("purchase_last_invoice", None)
+        if last in by_id:
+            st.session_state["purchase_history_invoice"] = last
+        if st.session_state.get("purchase_history_invoice") not in by_id:
+            st.session_state["purchase_history_invoice"] = ids[0]
+        iid = st.selectbox("Fatura ayrıntısı",ids,key="purchase_history_invoice",
+            format_func=lambda i: f"{by_id[i]['invoice_date']} | {by_id[i]['supplier']} | {by_id[i]['invoice_no']}")
+        invoice = by_id[iid]
+        st.write("Not:",invoice.get("note") or "—")
+        try:
+            lines = sb.table(PURCHASE_LINES).select("*").eq("invoice_id",iid).order("line_no").limit(500).execute().data
+            st.dataframe(pd.DataFrame(lines).reindex(columns=["product_name","barcode","quantity","unit_gross","vat","gross_total","stock_before","stock_after","cost_before","cost_after"]).rename(columns={
+                "product_name":"Ürün Adı","barcode":"Barkod","quantity":"Adet","unit_gross":"Birim Alış (KDV Dahil)",
+                "vat":"KDV (%)","gross_total":"Satır Toplamı (KDV Dahil)","stock_before":"Önceki Stok",
+                "stock_after":"Yeni Stok","cost_before":"Önceki Maliyet","cost_after":"Yeni Ortalama Maliyet"}),
+                use_container_width=True,hide_index=True)
+            purchase_document(sb,invoice)
+        except Exception:
+            st.error("Fatura ayrıntısı açılamadı.")
+    else:
+        st.info("Fatura bulunamadı.")
+    st.divider()
+    barcode=normalized_barcode(st.text_input("Ürün alış geçmişi için barkod",key="purchase_history_barcode"))
+    if barcode:
+        try:
+            lines=sb.table(PURCHASE_LINES).select("product_name,barcode,quantity,unit_gross,vat,gross_total,cost_after,koza_purchase_invoices(supplier,invoice_no,invoice_date,created_at)").eq("barcode",barcode).limit(200).execute().data
+            records=[]
+            for line in lines:
+                inv=line.get("koza_purchase_invoices") or {}
+                records.append({"Tarih":inv.get("invoice_date"),"Tedarikçi":inv.get("supplier"),
+                    "Fatura No":inv.get("invoice_no"),"Ürün Adı":line["product_name"],"Adet":line["quantity"],
+                    "Birim Alış (KDV Dahil)":line["unit_gross"],"KDV (%)":line["vat"],
+                    "Sonraki Ortalama Maliyet":line["cost_after"]})
+            if records:
+                st.dataframe(pd.DataFrame(records).sort_values("Tarih",ascending=False),hide_index=True,use_container_width=True)
+            else:
+                st.info("Bu barkod için alış kaydı bulunamadı.")
+        except Exception:
+            st.error("Ürün alış geçmişi açılamadı.")
+
+
+def purchase_page(sb, rows):
+    st.subheader("Mal Alımı / Faturalı Stok Girişi")
+    st.caption("Tüm alış fiyatları KDV dahildir. Mal alımı merkez stoku artırır; pazaryerlerine veri göndermez.")
+    if st.session_state.get("purchase_notice"):
+        st.success(st.session_state.pop("purchase_notice"))
+    if st.session_state.pop("purchase_open_history",False):
+        st.session_state["purchase_mode"]="Alış Geçmişi"
+    mode=st.radio("Mal Alımı",["Yeni Fatura","Alış Geçmişi"],horizontal=True,key="purchase_mode")
+    if mode=="Alış Geçmişi":
+        purchase_history(sb)
+        return
+    if st.session_state.get("purchase_pending"):
+        st.warning("Önceki fatura kaydının sonucu doğrulanamadı. Aynı kayıt güvenli biçimde yeniden doğrulanabilir.")
+        if st.button("Fatura kaydını doğrula / tekrar dene",key="purchase_retry"):
+            purchase_submit(sb)
+        return
+    if "purchase_draft_id" not in st.session_state:
+        st.session_state["purchase_draft_id"]=str(uuid.uuid4())
+        st.session_state["purchase_draft"]=[]
+    draft_id=st.session_state["purchase_draft_id"]
+    lines=st.session_state["purchase_draft"]
+    st.markdown("#### Fatura bilgileri")
+    a,b,c=st.columns(3)
+    supplier=a.text_input("Tedarikçi (örn. Migros, Özdilek)",key="purchase_supplier_"+draft_id,max_chars=200)
+    number=b.text_input("Fatura No / Fiş No",key="purchase_number_"+draft_id,max_chars=120)
+    date=c.date_input("Fatura tarihi",value=datetime.now(timezone(timedelta(hours=3))).date(),key="purchase_date_"+draft_id,format="DD.MM.YYYY")
+    note=st.text_area("Açıklama / Not",key="purchase_note_"+draft_id,max_chars=4000)
+    st.markdown("#### Ürün ekle")
+    stock_camera_input("purchase")
+    barcode=normalized_barcode(st.text_input("Barkodu okut veya yaz",key="purchase_barcode",placeholder="Barkod numarası"))
+    matches=[r for r in rows if barcode and normalized_barcode(r.get("barcode"))==barcode]
+    if barcode and not matches:
+        st.warning("Barkod bulunamadı. Ürün Yönetimi'nden başlangıç stoku 0 olan yeni ürün ekle; ardından bu faturada adetini gir.")
+    if matches:
+        if len(matches)>1:
+            st.warning("Aynı barkod birden fazla SKU'da var. Doğru ürünü seç.")
+        item=pick_product(matches,"purchase_item_"+barcode)
+        if item:
+            st.write(item["name"])
+            a,b,c=st.columns(3)
+            a.metric("Mevcut Stok",int(item.get("stock") or 0))
+            b.metric("Mevcut Alış (KDV Dahil)",purchase_money(item.get("cost") or 0,3))
+            c.metric("KDV (%)",format_number(item.get("vat"),2) or "Tanımsız")
+            with st.form("purchase_add_"+draft_id+"_"+item["sku"], clear_on_submit=True):
+                qty=st.number_input("Alınan adet",min_value=1,max_value=INT_MAX,value=1,step=1)
+                unit=st.text_input("Birim alış fiyatı (KDV DAHİL TL)",placeholder="Örnek: 45,90")
+                if st.form_submit_button("Faturaya ekle"):
+                    try:
+                        if len(lines)>=500:
+                            raise ValueError("Bir faturada en fazla 500 satır olabilir.")
+                        gross=parse_number(unit,"cost")
+                        if item.get("vat") is None:
+                            raise ValueError("Ürünün KDV oranını Ürün Yönetimi'nden tanımla.")
+                        vat=parse_number(item["vat"],"vat")
+                        entry={"sku":item["sku"],"barcode":item["barcode"],"name":item["name"],
+                               "quantity":int(qty),"unit_gross":format_number(gross,3),"vat":format_number(vat,2)}
+                        st.session_state["purchase_draft"]=lines+[entry]
+                        st.session_state["purchase_notice"]="Ürün faturaya eklendi. Henüz stok değişmedi."
+                        st.rerun()
+                    except ValueError as exc:
+                        st.error(str(exc))
+    st.divider()
+    st.markdown("#### Faturadaki ürünler")
+    if not lines:
+        st.info("Henüz fatura satırı eklenmedi.")
+        return
+    st.dataframe(pd.DataFrame([{"Ürün Adı":l["name"],"Barkod":l["barcode"],"Adet":l["quantity"],
+        "Birim Alış (KDV Dahil)":float(l["unit_gross"]),"KDV (%)":float(l["vat"]),
+        "Satır Toplamı":float((purchase_decimal(l["unit_gross"])*l["quantity"]).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP))}
+        for l in lines]),hide_index=True,use_container_width=True)
+    remove=st.selectbox("Kaldırılacak satır",list(range(len(lines))),format_func=lambda i:f"{i+1}. {lines[i]['name']} ({lines[i]['quantity']} adet)",key="purchase_remove_"+draft_id)
+    if st.button("Seçili satırı kaldır"):
+        st.session_state["purchase_draft"]=[l for i,l in enumerate(lines) if i!=remove]
+        st.rerun()
+    try:
+        preview,total,zero=purchase_preview(lines,rows)
+    except ValueError as exc:
+        st.error(str(exc))
+        return
+    a,b=st.columns(2)
+    a.metric("Toplam adet",sum(l["quantity"] for l in lines))
+    b.metric("Fatura toplamı (KDV dahil)",purchase_money(total))
+    st.markdown("#### Kayıt sonrası tahmini stok ve maliyet")
+    st.dataframe(pd.DataFrame(preview),hide_index=True,use_container_width=True)
+    st.caption("Aynı barkod / SKU farklı fiyatlarla alınırsa adetler birleşir. Ağırlıklı ortalama, kayıt anındaki güncel stokla yeniden hesaplanır. Fatura belgesini kayıt sonrasında Alış Geçmişi'nde ekleyebilirsin.")
+    accept_zero=False
+    if zero:
+        st.warning("Bazı alış fiyatları veya mevcut stok maliyetleri 0 TL. Bunlar gerçekten ücretsiz değilse önce düzelt.")
+        accept_zero=st.checkbox("0 TL maliyetlerin doğru olduğunu onaylıyorum.",key="purchase_zero_"+draft_id)
+    with st.form("purchase_confirm_"+draft_id):
+        confirm=st.checkbox("Fatura bilgilerini, adetleri ve KDV dahil fiyatları kontrol ettim.")
+        if st.form_submit_button("Faturayı kaydet ve stoku artır",type="primary"):
+            if not confirm or (zero and not accept_zero):
+                st.error("Faturayı ve gerekiyorsa sıfır maliyeti onayla.")
+            elif not supplier.strip() or not number.strip() or date is None:
+                st.error("Tedarikçi, fatura/fiş numarası ve tarih zorunludur.")
+            else:
+                st.session_state["purchase_pending"]={"p_id":draft_id,"p_supplier":supplier.strip(),
+                    "p_invoice_no":number.strip(),"p_invoice_date":date.isoformat(),"p_note":note,
+                    "p_lines":[{k:l[k] for k in ("sku","barcode","quantity","unit_gross","vat")} for l in lines],
+                    "p_accept_zero":accept_zero}
+                purchase_submit(sb)
+
+
+
 def main():
     try:
         sb = get_supabase()
@@ -996,7 +1283,7 @@ def main():
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi",
-                            "Stok Yönetimi", "Excel Aktarımı", "Depo Sayımı", "Trendyol"], horizontal=True, label_visibility="collapsed")
+                            "Stok Yönetimi", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Trendyol"], horizontal=True, label_visibility="collapsed")
     low = df[df["stock"].fillna(0) <= df["min_stock"].fillna(2)]
 
     if page == "Genel Bakış":
@@ -1050,7 +1337,7 @@ def main():
             b.metric("Alış fiyatı", f"{float(item.get('cost') or 0):.3f} TL")
             st.caption("Boş fiyat tanımsızdır. Bir fiyatı silmek istiyorsan alanı boşaltarak kaydet.")
             with st.form("price_" + item["sku"]):
-                values = {k: st.text_input(f"{v} satış fiyatı (TL)", value=format_number(item.get(k)))
+                values = {k: st.text_input(f"{v} satış fiyatı (KDV dahil TL)", value=format_number(item.get(k)))
                           for k, v in CHANNELS.items()}
                 if st.form_submit_button("Fiyatları kaydet"):
                     try:
@@ -1064,6 +1351,7 @@ def main():
                         st.error(str(exc))
 
     elif page == "Stok Yönetimi":
+        st.caption("Faturalı stok girişi ve maliyet güncellemesi için Mal Alımı bölümünü kullan. Buradaki stok işlemleri alış maliyetini değiştirmez.")
         stock_camera_input()
         barcode = st.text_input("Barkodu okut veya yaz", placeholder="Barkod numarası", key="stock_barcode")
         matches = [r for r in rows if barcode.strip() and normalized_barcode(r["barcode"]) == normalized_barcode(barcode)]
@@ -1092,6 +1380,9 @@ def main():
                             save_change(sb, item, {"stock": target}, f"Stok güncellendi: {current} → {target} adet.")
                         except ValueError as exc:
                             st.error(str(exc))
+
+    elif page == "Mal Alımı":
+        purchase_page(sb, rows)
 
     elif page == "Depo Sayımı":
         count_v2_page(sb, rows)
