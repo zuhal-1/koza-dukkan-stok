@@ -5,7 +5,17 @@ from supabase import create_client
 
 st.set_page_config(page_title="Koza Dükkan Stok Paneli", page_icon="📦", layout="wide")
 
-CHANNELS = ["Trendyol", "Hepsiburada", "N11", "Amazon", "PTT AVM"]
+CHANNELS = [
+    "Trendyol",
+    "Hepsiburada",
+    "N11",
+    "Amazon",
+    "PTT AVM",
+    "Pazarama",
+    "Ecza1",
+    "Farmazon",
+    "ÇiçekSepeti",
+    "Shopier"
 
 @st.cache_resource
 def get_supabase():
