@@ -1,242 +1,490 @@
-import streamlit as st
-import pandas as pd
+import io
+import re
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+
+import pandas as pd
+import streamlit as st
 from supabase import create_client
 
 st.set_page_config(page_title="Koza Dükkan Stok Paneli", page_icon="📦", layout="wide")
 
-CHANNELS = ["Trendyol", "Hepsiburada", "N11", "Amazon", "PTT AVM", "Pazarama", "Ecza1", "Farmazon", "ÇiçekSepeti", "Shopier"]
+CHANNELS = {
+    "trendyol": "Trendyol", "hepsiburada": "Hepsiburada", "n11": "N11",
+    "amazon": "Amazon", "pttavm": "PTT AVM", "pazarama": "Pazarama",
+    "ecza1": "Ecza1", "farmazon": "Farmazon", "ciceksepeti": "ÇiçekSepeti",
+    "shopier": "Shopier"
+}
+LABELS = {
+    "sku": "İç SKU", "barcode": "Barkod", "name": "Ürün Adı",
+    "brand": "Marka", "category": "Kategori", "variant": "Varyant",
+    "stock": "Merkez Stok", "cost": "Alış Fiyatı", "vat": "KDV (%)",
+    "min_stock": "Minimum Stok", "description": "Açıklama",
+    **{k: v + " Fiyatı" for k, v in CHANNELS.items()}
+}
+FIELDS = list(LABELS)
+BASIC = ["name", "barcode", "stock", "cost"]
+ALIASES = {
+    "sku": ["İç SKU", "SKU", "Ürün Kodu", "Stok Kodu"],
+    "barcode": ["Barkod", "Orijinal Barkod / GTIN", "GTIN"],
+    "name": ["Ürün Adı", "Ürün adı", "Urun Adi"],
+    "brand": ["Marka"], "category": ["Kategori"],
+    "variant": ["Varyant", "Renk / Varyant"],
+    "stock": ["Merkez Stok", "Stok", "Adet", "Depo Stoğu", "Depo Stogu"],
+    "cost": ["Alış Fiyatı", "Ürünün alış fiyatı", "Alis Fiyati"],
+    "vat": ["KDV (%)", "KDV"],
+    "min_stock": ["Minimum Stok", "Minimum stok uyarısı"],
+    "description": ["Açıklama", "Ürün açıklaması"],
+    **{k: [v + " Fiyatı", v + " satış fiyatı", v + " Satış Fiyatı"] for k, v in CHANNELS.items()}
+}
+ALIASES["trendyol"].append("Trendyol Fiyati")
+ALIASES["amazon"].append("Amazon Türkiye Fiyatı")
+INT_MAX = 2147483647
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
 
 @st.cache_resource
 def get_supabase():
-    return create_client(
-        st.secrets["SUPABASE_URL"],
-        st.secrets["SUPABASE_SECRET_KEY"]
-    )
+    return create_client(st.secrets["SUPABASE_URL"], st.secrets["SUPABASE_SECRET_KEY"])
 
-def get_df(sb):
-    rows = sb.table("products").select("*").order("name").execute().data
-    columns = {
-        "sku": "İç SKU",
-        "barcode": "Barkod",
-        "name": "Ürün Adı",
-        "variant": "Varyant",
-        "brand": "Marka",
-        "category": "Kategori",
-        "stock": "Merkez Stok",
-        "cost": "Alış Fiyatı",
-        "vat": "KDV (%)",
-        "trendyol": "Trendyol Fiyatı",
-        "hepsiburada": "Hepsiburada Fiyatı",
-        "n11": "N11 Fiyatı",
-        "amazon": "Amazon Fiyatı",
-        "pttavm": "PTT AVM Fiyatı",
-"pazarama": "Pazarama Fiyatı",
-"ecza1": "Ecza1 Fiyatı",
-"farmazon": "Farmazon Fiyatı",
-"ciceksepeti": "ÇiçekSepeti Fiyatı",
-"shopier": "Shopier Fiyatı",
-        "min_stock": "Minimum Stok",
-        "description": "Açıklama"
-    }
-    return pd.DataFrame(rows)
 
-def import_excel(file, sb):
-    df = pd.read_excel(file, sheet_name="Program_Yukleme", dtype=str)
-    df.columns = df.columns.astype(str).str.replace("\xa0", " ", regex=False).str.strip()
+def fetch_rows(sb):
+    rows = []
+    offset = 0
+    while True:
+        page = sb.table("products").select("*").order("name").order("sku").range(offset, offset + 499).execute().data
+        rows.extend(page)
+        if len(page) < 500:
+            return rows
+        offset += 500
 
-    aliases = {
-        "sku": ["İç SKU", "SKU", "Stok Kodu"],
-        "barcode": ["Orijinal Barkod / GTIN", "Barkod"],
-        "name": ["Ürün Adı", "Ürün adı", "Urun Adi"],
-        "variant": ["Renk / Varyant", "Varyant"],
-        "brand": ["Marka"],
-        "category": ["Kategori"],
-        "stock": ["Merkez Stok", "Stok", "Adet", "Depo Stoğu", "Depo Stogu"],
-        "cost": ["Alış Fiyatı", "Ürünün alış fiyatı", "Alis Fiyati"],
-        "vat": ["KDV (%)", "KDV"],
-        "trendyol": ["Trendyol Fiyatı", "Trendyol satış fiyatı", "Trendyol Fiyati"],
-        "hepsiburada": ["Hepsiburada Fiyatı", "Hepsiburada satış fiyatı"],
-        "n11": ["N11 Fiyatı", "N11 satış fiyatı"],
-        "amazon": ["Amazon Fiyatı", "Amazon satış fiyatı"],
-        "pttavm": ["PTT AVM Fiyatı", "PTT AVM satış fiyatı"],
-"pazarama": ["Pazarama Fiyatı"],
-"ecza1": ["Ecza1 Fiyatı"],
-"farmazon": ["Farmazon Fiyatı"],
-"ciceksepeti": ["ÇiçekSepeti Fiyatı"],
-"shopier": ["Shopier Fiyatı"],
-        "min_stock": ["Minimum Stok", "Minimum stok uyarısı"],
-        "description": ["Açıklama", "Ürün açıklaması"]
-    }
 
-    cols = {
-        k: next((x for x in opts if x in df.columns), None)
-        for k, opts in aliases.items()
-    }
+def text(value):
+    return "" if value is None or pd.isna(value) else str(value).strip()
 
-    if not cols["barcode"] or not cols["name"]:
-        raise ValueError("Excel dosyasında Barkod ve Ürün Adı sütunları bulunamadı.")
 
-    def val(row, key, default=""):
-        col = cols[key]
-        if not col or pd.isna(row[col]) or str(row[col]).strip() == "":
-            return default
-        return str(row[col]).strip()
+def parse_number(value, field):
+    raw = text(value).replace(",", ".")
+    try:
+        number = Decimal(raw)
+        if not number.is_finite() or number < 0:
+            raise ValueError
+        if field in ("stock", "min_stock"):
+            if number != number.to_integral_value() or number > INT_MAX:
+                raise ValueError
+            return int(number)
+        places = 3 if field == "cost" else 2
+        maximum = Decimal("999999999.999") if field == "cost" else (
+            Decimal("100") if field == "vat" else Decimal("9999999999.99"))
+        if number > maximum or number != number.quantize(Decimal(1).scaleb(-places)):
+            raise ValueError
+        return float(number)
+    except (InvalidOperation, ValueError):
+        raise ValueError(f"{LABELS[field]}: geçerli, negatif olmayan sayı girin. Adetler tam sayı olmalı.")
 
-    def num(value, default=0):
-        try:
-            return float(str(value).replace(",", "."))
-        except:
-            return default
 
-    records = []
-    for i, row in df.iterrows():
-        barcode = val(row, "barcode")
-        name = val(row, "name")
+def format_number(value, places=2):
+    return "" if value is None or pd.isna(value) else f"{float(value):.{places}f}"
 
-        if not barcode or barcode.lower() == "nan" or not name or name.lower() == "nan":
-            continue
 
-        record = {
-            "sku": val(row, "sku", f"KD-{i+1:04d}"),
-            "barcode": barcode,
-            "name": name,
-            "variant": val(row, "variant"),
-            "brand": val(row, "brand"),
-            "category": val(row, "category"),
-            "stock": int(num(val(row, "stock"), 0)),
-            "cost": num(val(row, "cost"), 0),
-            "vat": num(val(row, "vat"), 20),
-            "trendyol": num(val(row, "trendyol"), 0) if val(row, "trendyol") else None,
-            "hepsiburada": num(val(row, "hepsiburada"), 0) if val(row, "hepsiburada") else None,
-            "n11": num(val(row, "n11"), 0) if val(row, "n11") else None,
-            "amazon": num(val(row, "amazon"), 0) if val(row, "amazon") else None,
-            "pttavm": num(val(row, "pttavm"), 0) if val(row, "pttavm") else None,
-"pazarama": num(val(row, "pazarama"), 0) if val(row, "pazarama") else None,
-"ecza1": num(val(row, "ecza1"), 0) if val(row, "ecza1") else None,
-"farmazon": num(val(row, "farmazon"), 0) if val(row, "farmazon") else None,
-"ciceksepeti": num(val(row, "ciceksepeti"), 0) if val(row, "ciceksepeti") else None,
-"shopier": num(val(row, "shopier"), 0) if val(row, "shopier") else None,
-            "min_stock": int(num(val(row, "min_stock"), 2)),
-            "description": val(row, "description"),
-            "updated_at": datetime.now(timezone.utc).isoformat()
-        }
-        records.append(record)
+def new_sku(used):
+    numbers = [int(m.group(1)) for s in used if (m := re.fullmatch(r"KD-(\d+)", s))]
+    i = max(numbers, default=0) + 1
+    while f"KD-{i:04d}" in used:
+        i += 1
+    return f"KD-{i:04d}"
 
-    for start in range(0, len(records), 100):
-        sb.table("products").upsert(
-            records[start:start+100],
-            on_conflict="sku"
-        ).execute()
 
-    return len(records)
+def normalized_barcode(value):
+    raw = text(value)
+    # Excel bazen tam sayıları .0 ile getirir; baştaki sıfırlar korunur.
+    if re.fullmatch(r"\d+\.0+", raw):
+        return raw.split(".")[0]
+    return raw
 
-try:
-    sb = get_supabase()
-    df = get_df(sb)
-except Exception as e:
-    st.error("Veritabanına bağlanılamadı. Streamlit Secrets ayarlarını kontrol et.")
-    st.exception(e)
-    st.stop()
 
-st.title("📦 Koza Dükkan | Stok ve Ürün Paneli")
-st.caption("Kalıcı veritabanı bağlantısı • Merkezi stok takibi • Pazaryerlerine ayrı fiyatlar")
-st.warning("Bu uygulama henüz pazaryerlerine bağlı değildir. Trendyol ve diğer kanalların siparişlerini otomatik çekme ve stok senkronizasyonu sonraki aşamada kurulacaktır.")
+def defaults():
+    return {"brand": "", "category": "", "variant": "", "description": "",
+            "stock": 0, "cost": 0.0, "vat": 20.0, "min_stock": 2,
+            **{key: None for key in CHANNELS}}
 
-t1, t2, t3 = st.tabs(["Genel Bakış", "Ürünler", "Excel Aktarımı"])
 
-with t1:
-    a, b, d = st.columns(3)
-    a.metric("Ürün sayısı", len(df))
-    b.metric("Toplam merkez stok", int(df["stock"].fillna(0).sum()) if len(df) else 0)
-    d.metric("Minimum stok seviyesinde", int((df["stock"].fillna(0) <= df["min_stock"].fillna(2)).sum()) if len(df) else 0)
+def as_frame(rows):
+    df = pd.DataFrame(rows).reindex(columns=FIELDS)
+    for key in ["stock", "cost", "vat", "min_stock", *CHANNELS]:
+        df[key] = pd.to_numeric(df[key], errors="coerce")
+    return df
 
-    if len(df):
-        low = df[df["stock"].fillna(0) <= df["min_stock"].fillna(2)]
-        st.subheader("Stok uyarıları")
-        st.dataframe(
-            low[["sku", "barcode", "name", "stock", "min_stock"]],
-            use_container_width=True,
-            hide_index=True
-        )
+
+def find_products(rows, query):
+    query = query.strip().casefold()
+    return [r for r in rows if not query or any(query in text(r.get(k)).casefold()
+                                                  for k in ("sku", "barcode", "name"))]
+
+
+def pick_product(rows, key):
+    if not rows:
+        st.info("Ürün bulunamadı.")
+        return None
+    by_sku = {r["sku"]: r for r in rows}
+    sku = st.selectbox("Ürün seç", list(by_sku), key=key,
+                       format_func=lambda x: f"{by_sku[x]['name']} | {by_sku[x]['barcode']} | {x}")
+    return by_sku[sku]
+
+
+def conditional_update(sb, original, fields):
+    if not fields:
+        return True
+    q = sb.table("products").update({**fields, "updated_at": now()}).eq("sku", original["sku"])
+    # Aynı ürün başka oturumda güncellenmişse eski değerle üzerine yazma.
+    if original.get("updated_at") is None:
+        q = q.is_("updated_at", "null")
     else:
-        st.info("Henüz ürün aktarılmadı. Excel Aktarımı sekmesinden dosyanı yükleyebilirsin.")
+        q = q.eq("updated_at", original["updated_at"])
+    if "stock" in fields:
+        q = q.eq("stock", original.get("stock", 0))
+    return bool(q.execute().data)
 
-with t2:
-    q = st.text_input("Ürün adı, barkod veya SKU ara")
-    shown = df
-    if q and len(df):
-        shown = df[df.astype(str).apply(
-            lambda s: s.str.contains(q, case=False, na=False)
-        ).any(axis=1)]
 
-        st.dataframe(
-        shown.drop(columns=["updated_at"], errors="ignore").rename(columns={
-            "sku": "Ürün Kodu",
-            "barcode": "Barkod",
-            "name": "Ürün Adı",
-            "variant": "Varyant",
-            "brand": "Marka",
-            "category": "Kategori",
-            "stock": "Merkez Stok",
-            "cost": "Alış Fiyatı",
-            "vat": "KDV (%)",
-            "trendyol": "Trendyol Fiyatı",
-            "hepsiburada": "Hepsiburada Fiyatı",
-            "n11": "N11 Fiyatı",
-            "amazon": "Amazon Fiyatı",
-            "pttavm": "PTT AVM Fiyatı",
-            "pazarama": "Pazarama Fiyatı",
-            "ecza1": "Ecza1 Fiyatı",
-            "farmazon": "Farmazon Fiyatı",
-            "ciceksepeti": "ÇiçekSepeti Fiyatı",
-            "shopier": "Shopier Fiyatı",
-            "min_stock": "Minimum Stok",
-            "description": "Açıklama"
-        }),
-        use_container_width=True,
-        hide_index=True
-    )
+def save_change(sb, row, fields, message):
+    try:
+        if not conditional_update(sb, row, fields):
+            st.error("Ürün başka bir oturumda değişmiş olabilir. Sayfayı yenileyip tekrar deneyin.")
+            return
+        st.session_state["notice"] = message
+        st.rerun()
+    except Exception:
+        st.error("İşlem doğrulanamadı. Yeniden işlem yapmadan önce güncel kaydı kontrol edin.")
 
-    st.download_button(
-        "Ürün listesini CSV indir",
-        df.to_csv(index=False).encode("utf-8-sig"),
-        "koza_urun_listesi.csv",
-        "text/csv"
-    )
 
-    st.divider()
-    st.subheader("Merkez stok düzeltme")
+def stock_after(current, amount, operation):
+    if amount < 1:
+        raise ValueError("En az 1 adet girin.")
+    new = current + amount if operation == "Stok girişi" else current - amount
+    if new < 0 or new > INT_MAX:
+        raise ValueError("Stok eksiye düşemez ve sayı geçerli aralıkta olmalıdır.")
+    return new
 
-    if len(df):
-        sku = st.selectbox("Ürün seç", df["sku"].tolist())
-        item = df[df["sku"] == sku].iloc[0]
 
-        with st.form("stock_form"):
-            qty = st.number_input(
-                "Yeni merkez stok",
-                min_value=0,
-                step=1,
-                value=int(item["stock"] or 0)
-            )
-            if st.form_submit_button("Stoku kaydet"):
-                sb.table("products").update({
-                    "stock": int(qty),
-                    "updated_at": datetime.now(timezone.utc).isoformat()
-                }).eq("sku", sku).execute()
-                st.success("Stok kaydedildi.")
-                st.rerun()
-
-with t3:
-    st.write("Koza Dükkan başlangıç Excel dosyanı buradan yükleyebilirsin.")
-    up = st.file_uploader("Excel dosyası seç (.xlsx)", type=["xlsx"])
-
-    if up and st.button("Ürünleri içe aktar"):
+def prepare_import(file, rows, allow_updates=False):
+    sheet = pd.read_excel(file, sheet_name="Program_Yukleme", dtype=str, keep_default_na=False)
+    sheet.columns = [str(c).replace("\xa0", " ").strip() for c in sheet.columns]
+    cols = {k: next((c for c in [*aliases, k] if c in sheet.columns), None)
+            for k, aliases in ALIASES.items()}
+    if not cols["barcode"] or not cols["name"]:
+        raise ValueError("Program_Yukleme sayfasında Barkod ve Ürün Adı sütunları gerekli.")
+    by_sku = {r["sku"]: r for r in rows}
+    by_barcode = {}
+    for r in rows:
+        by_barcode.setdefault(normalized_barcode(r.get("barcode")), []).append(r)
+    used = set(by_sku)
+    seen = set()
+    seen_unspecified = set()
+    inserts, updates, errors = [], [], []
+    skipped = 0
+    for i, row in sheet.iterrows():
+        values = {k: text(row[c]) if c else "" for k, c in cols.items()}
+        if not any(values.values()):
+            continue
         try:
-            n = import_excel(up, sb)
-            st.success(f"{n} ürün kaydı aktarıldı veya güncellendi.")
-            st.rerun()
-        except Exception as e:
-            st.error(f"Aktarım yapılamadı: {e}")
+            barcode = normalized_barcode(values["barcode"])
+            name = values["name"]
+            if not barcode or not name:
+                raise ValueError("Barkod ve ürün adı boş bırakılamaz.")
+            sku = values["sku"]
+            if sku:
+                previous = by_sku.get(sku)
+                if previous and normalized_barcode(previous.get("barcode")) != barcode:
+                    raise ValueError("Bu SKU farklı barkoda ait. Kayıt değiştirilmedi.")
+            else:
+                if barcode in seen_unspecified:
+                    raise ValueError("Aynı barkod dosyada tekrar ediyor; ayrı SKU belirtin.")
+                seen_unspecified.add(barcode)
+                matches = by_barcode.get(barcode, [])
+                if len(matches) > 1:
+                    raise ValueError("Barkod birden fazla üründe var; SKU belirtin.")
+                previous = matches[0] if matches else None
+                sku = previous["sku"] if previous else new_sku(used)
+            if sku in seen:
+                raise ValueError("Aynı SKU dosyada tekrar ediyor.")
+            seen.add(sku)
+            used.add(sku)
+            if previous and not allow_updates:
+                skipped += 1
+                continue
+            data = {"sku": sku, "barcode": barcode, "name": name}
+            for key, value in values.items():
+                if key in ("sku", "barcode", "name") or value == "":
+                    continue
+                data[key] = parse_number(value, key) if key in (
+                    "stock", "cost", "vat", "min_stock", *CHANNELS) else value
+            if previous:
+                changed = {k: v for k, v in data.items() if k != "sku" and previous.get(k) != v}
+                if changed:
+                    updates.append((previous, changed))
+                else:
+                    skipped += 1
+            else:
+                inserts.append({**defaults(), **data})
+        except ValueError as exc:
+            errors.append(f"Excel satır {i + 2}: {exc}")
+    return inserts, updates, errors, skipped
 
-    st.caption("Alış fiyatı 0 olan kayıtlar korunur. Aynı barkodlu farklı SKU kayıtları birleştirilmez.")
+
+def apply_import(sb, inserts, updates):
+    inserted = updated = conflicted = 0
+    for start in range(0, len(inserts), 100):
+        batch = [{**r, "updated_at": now()} for r in inserts[start:start+100]]
+        # insert, upsert değil: mevcut SKU yanlışlıkla üzerine yazılmaz.
+        result = sb.table("products").insert(batch).execute()
+        if not result.data or len(result.data) != len(batch):
+            raise RuntimeError("Yeni kayıt sayısı doğrulanamadı.")
+        inserted += len(batch)
+    for previous, fields in updates:
+        if conditional_update(sb, previous, fields):
+            updated += 1
+        else:
+            conflicted += 1
+    return inserted, updated, conflicted
+
+
+def excel_bytes(df):
+    out = io.BytesIO()
+    with pd.ExcelWriter(out, engine="openpyxl") as writer:
+        df.rename(columns=LABELS).to_excel(writer, sheet_name="Program_Yukleme", index=False)
+        ws = writer.sheets["Program_Yukleme"]
+        # Barkod ve SKU'ları metin olarak koru, formül olarak yorumlama.
+        for row in ws.iter_rows(min_row=2):
+            for cell in row:
+                if isinstance(cell.value, str) and cell.data_type == "f":
+                    cell.data_type = "s"
+        for key in ("sku", "barcode"):
+            for col in range(1, len(df.columns) + 1):
+                if df.columns[col-1] == key:
+                    for cell in ws.iter_cols(min_col=col, max_col=col, min_row=2):
+                        for c in cell:
+                            c.number_format = "@"
+        ws.freeze_panes = "A2"
+        ws.auto_filter.ref = ws.dimensions
+    return out.getvalue()
+
+
+def table(df, fields):
+    st.dataframe(df[fields].rename(columns=LABELS), hide_index=True, use_container_width=True,
+                 column_config={
+                     "Ürün Adı": st.column_config.TextColumn(width="large"),
+                     "Barkod": st.column_config.TextColumn(width="medium"),
+                     "Merkez Stok": st.column_config.NumberColumn(format="%d"),
+                     "Alış Fiyatı": st.column_config.NumberColumn(format="%.3f TL")
+                 })
+
+
+def product_form(sb, rows, original=None):
+    editing = original is not None
+    item = original or defaults()
+    sku = item.get("sku", new_sku({r["sku"] for r in rows}))
+    with st.form("edit_" + sku if editing else "new_product"):
+        sku_value = st.text_input("İç SKU", value=sku, disabled=editing).strip()
+        barcode = st.text_input("Barkod", value=text(item.get("barcode"))).strip()
+        name = st.text_input("Ürün adı", value=text(item.get("name"))).strip()
+        brand = st.text_input("Marka", value=text(item.get("brand"))).strip()
+        category = st.text_input("Kategori", value=text(item.get("category"))).strip()
+        variant = st.text_input("Varyant", value=text(item.get("variant"))).strip()
+        cost = st.text_input("Alış fiyatı (TL)", value=format_number(item.get("cost"), 3))
+        vat = st.text_input("KDV (%)", value=format_number(item.get("vat"), 2))
+        minimum = st.number_input("Minimum stok", min_value=0, max_value=INT_MAX,
+                                  value=int(item.get("min_stock") or 0), step=1)
+        stock = None
+        if not editing:
+            stock = st.number_input("Başlangıç stoku", min_value=0, max_value=INT_MAX, value=0, step=1)
+        desc = st.text_area("Açıklama", value=text(item.get("description")))
+        same_barcode = st.checkbox("Aynı barkod başka SKU'da mevcutsa ayrı ürün olarak kaydetmeyi onaylıyorum.")
+        submitted = st.form_submit_button("Değişiklikleri kaydet" if editing else "Yeni ürün ekle")
+        if not submitted:
+            return
+        try:
+            if not sku_value or not barcode or not name:
+                raise ValueError("SKU, barkod ve ürün adı zorunludur.")
+            if not editing and any(r["sku"] == sku_value for r in rows):
+                raise ValueError("Bu SKU zaten kullanılıyor.")
+            if (not editing or barcode != text(item.get("barcode"))) and not same_barcode and any(
+                text(r.get("barcode")) == barcode and r["sku"] != sku_value for r in rows
+            ):
+                raise ValueError("Bu barkod başka SKU'da mevcut. Ayrı ürünse kutuyu onaylayın.")
+            data = {"barcode": barcode, "name": name, "brand": brand, "category": category,
+                    "variant": variant, "cost": parse_number(cost, "cost"), "vat": parse_number(vat, "vat"),
+                    "min_stock": int(minimum), "description": desc}
+            if editing:
+                changed = {k: v for k, v in data.items() if item.get(k) != v}
+                if changed:
+                    save_change(sb, item, changed, "Ürün bilgileri kaydedildi.")
+                else:
+                    st.info("Değişiklik yok.")
+            else:
+                result = sb.table("products").insert({**defaults(), **data, "sku": sku_value,
+                                                       "stock": int(stock), "updated_at": now()}).execute()
+                if not result.data:
+                    st.error("Kayıt doğrulanamadı. Ürün listesini kontrol edin.")
+                    return
+                st.session_state["notice"] = "Yeni ürün kaydedildi."
+                st.rerun()
+        except ValueError as exc:
+            st.error(str(exc))
+        except Exception:
+            st.error("Kayıt yapılamadı veya doğrulanamadı. Ürün listesini kontrol edin.")
+
+
+def main():
+    try:
+        sb = get_supabase()
+        rows = fetch_rows(sb)
+        df = as_frame(rows)
+    except Exception:
+        st.error("Veritabanına bağlanılamadı. Secrets ve bağlantı ayarlarını kontrol edin.")
+        st.stop()
+
+    st.title("📦 Koza Dükkan")
+    st.caption("Stok ve ürün yönetimi · 10 satış kanalı")
+    st.info("Pazaryeri API bağlantıları henüz kurulmadı. Buradaki değişiklikler yalnızca merkezi veritabanına kaydedilir.")
+    if "notice" in st.session_state:
+        st.success(st.session_state.pop("notice"))
+    page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi",
+                            "Stok Yönetimi", "Excel Aktarımı"], horizontal=True, label_visibility="collapsed")
+    low = df[df["stock"].fillna(0) <= df["min_stock"].fillna(2)]
+
+    if page == "Genel Bakış":
+        a, b, c = st.columns(3)
+        a.metric("Ürün sayısı", len(rows))
+        b.metric("Toplam merkez stok", int(df["stock"].fillna(0).sum()))
+        c.metric("Minimum stok seviyesinde", len(low))
+        st.subheader("Kritik stok uyarıları")
+        if low.empty:
+            st.success("Kritik stokta ürün bulunmuyor.")
+        else:
+            table(low, ["name", "barcode", "stock", "min_stock"])
+
+    elif page == "Ürünler":
+        q = st.text_input("Ürün adı, barkod veya SKU ara")
+        only_low = st.checkbox("Sadece kritik stoktaki ürünler")
+        found = as_frame(find_products(rows, q))
+        if only_low:
+            found = found[found["stock"].fillna(0) <= found["min_stock"].fillna(2)]
+        st.caption(f"{len(found)} ürün")
+        table(found, BASIC)
+        selected = pick_product(find_products(rows, q), "detail_product")
+        if selected:
+            st.caption(f"SKU: {selected['sku']} | Barkod: {selected['barcode']}")
+            st.write(f"**{selected['name']}**")
+            st.write(f"Marka: {text(selected.get('brand')) or '—'} · Kategori: {text(selected.get('category')) or '—'}")
+            st.write(f"Merkez stok: {selected.get('stock', 0)} · Minimum stok: {selected.get('min_stock', 2)}")
+        st.download_button("Tüm ürünleri Excel indir", excel_bytes(df), "koza_urun_listesi.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        st.download_button("Tüm ürünleri CSV indir", df.rename(columns=LABELS).to_csv(index=False).encode("utf-8-sig"),
+                           "koza_urun_listesi.csv", "text/csv")
+
+    elif page == "Ürün Yönetimi":
+        mode = st.radio("İşlem", ["Mevcut ürünü düzenle", "Yeni ürün ekle"], horizontal=True)
+        if mode == "Yeni ürün ekle":
+            product_form(sb, rows)
+        else:
+            q = st.text_input("Ürün adı, barkod veya SKU ara")
+            selected = pick_product(find_products(rows, q), "edit_product")
+            if selected:
+                product_form(sb, rows, selected)
+
+    elif page == "Fiyat Yönetimi":
+        q = st.text_input("Ürün adı, barkod veya SKU ara")
+        item = pick_product(find_products(rows, q), "price_product")
+        if item:
+            st.subheader(item["name"])
+            st.caption(f"Barkod: {item['barcode']} · SKU: {item['sku']}")
+            a, b = st.columns(2)
+            a.metric("Merkez stok", int(item.get("stock") or 0))
+            b.metric("Alış fiyatı", f"{float(item.get('cost') or 0):.3f} TL")
+            st.caption("Boş fiyat tanımsızdır. Bir fiyatı silmek istiyorsan alanı boşaltarak kaydet.")
+            with st.form("price_" + item["sku"]):
+                values = {k: st.text_input(f"{v} satış fiyatı (TL)", value=format_number(item.get(k)))
+                          for k, v in CHANNELS.items()}
+                if st.form_submit_button("Fiyatları kaydet"):
+                    try:
+                        parsed = {k: parse_number(v, k) if v.strip() else None for k, v in values.items()}
+                        changed = {k: v for k, v in parsed.items() if item.get(k) != v}
+                        if changed:
+                            save_change(sb, item, changed, "Satış fiyatları kaydedildi.")
+                        else:
+                            st.info("Değişiklik yok.")
+                    except ValueError as exc:
+                        st.error(str(exc))
+
+    elif page == "Stok Yönetimi":
+        barcode = st.text_input("Barkodu okut veya yaz", placeholder="Barkod numarası")
+        matches = [r for r in rows if barcode.strip() and normalized_barcode(r["barcode"]) == normalized_barcode(barcode)]
+        if not barcode.strip():
+            st.info("Barkodu yazabilir veya klavye gibi çalışan barkod okuyucu ile okutabilirsin.")
+        elif not matches:
+            st.warning("Bu barkod bulunamadı. Ürün Yönetimi bölümünden ekleyebilirsin.")
+        else:
+            if len(matches) > 1:
+                st.warning("Aynı barkoda sahip birden fazla SKU var. Doğru ürünü seç.")
+            item = pick_product(matches, "stock_product_" + normalized_barcode(barcode))
+            if item:
+                current = int(item.get("stock") or 0)
+                st.metric("Mevcut merkez stok", current)
+                operation = st.radio("İşlem", ["Stok girişi", "Stok çıkışı", "Stok düzeltme"], horizontal=True)
+                with st.form("stock_" + item["sku"] + operation, clear_on_submit=True):
+                    qty = st.number_input("Yeni stok adedi" if operation == "Stok düzeltme" else "İşlem adedi",
+                                          min_value=0 if operation == "Stok düzeltme" else 1,
+                                          max_value=INT_MAX, step=1, value=current if operation == "Stok düzeltme" else 1)
+                    confirm = st.checkbox("Ürünü ve işlem adedini kontrol ettim.")
+                    if st.form_submit_button("Stok işlemini kaydet"):
+                        try:
+                            if not confirm:
+                                raise ValueError("İşlemi onaylayın.")
+                            target = int(qty) if operation == "Stok düzeltme" else stock_after(current, int(qty), operation)
+                            save_change(sb, item, {"stock": target}, f"Stok güncellendi: {current} → {target} adet.")
+                        except ValueError as exc:
+                            st.error(str(exc))
+
+    elif page == "Excel Aktarımı":
+        st.write("Program_Yukleme sayfası bulunan .xlsx dosyasını yükleyin.")
+        st.download_button("Mevcut ürünlerin Excel yedeği", excel_bytes(df), "koza_urun_yedegi.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        st.download_button("Boş Excel şablonu", excel_bytes(pd.DataFrame(columns=FIELDS)), "koza_sablon.xlsx",
+                           mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+        uploaded = st.file_uploader("Excel dosyası seç", type=["xlsx"])
+        allow_updates = st.checkbox("Mevcut SKU'ları da güncelle (stok ve fiyat değişebilir)", value=False)
+        st.caption("Varsayılan olarak mevcut ürünler atlanır. Güncelleme açılırsa boş hücreler eski değerleri silmez.")
+        if uploaded:
+            try:
+                inserts, updates, errors, skipped = prepare_import(uploaded, rows, allow_updates)
+                st.write(f"Yeni: {len(inserts)} · Güncellenecek: {len(updates)} · Atlanan: {skipped}")
+                if errors:
+                    st.error("Dosyada hatalı satırlar var; hiçbir kayıt yapılmadı.")
+                    st.write("\n".join(errors[:30]))
+                    if len(errors) > 30:
+                        st.caption(f"Toplam {len(errors)} hata.")
+                else:
+                    preview = inserts + [{"sku": old["sku"], "barcode": old["barcode"],
+                                          "name": old["name"], **fields} for old, fields in updates]
+                    if preview:
+                        st.dataframe(as_frame(preview)[["sku", "barcode", "name", "stock", "cost"]].rename(columns=LABELS),
+                                     use_container_width=True, hide_index=True)
+                        confirm = st.checkbox("Önizlemeyi kontrol ettim, aktarımı onaylıyorum.")
+                        if st.button("Excel aktarımını başlat", disabled=not confirm):
+                            try:
+                                n, u, conflicts = apply_import(sb, inserts, updates)
+                                st.session_state["notice"] = f"Yeni: {n}, güncellenen: {u}, çakışma nedeniyle atlanan: {conflicts}."
+                                st.rerun()
+                            except Exception:
+                                st.error("Aktarım kesildi. Bazı kayıtlar kaydedilmiş olabilir; yeniden yüklemeden önce güncel listeyi kontrol edin.")
+                    else:
+                        st.info("Aktarılacak yeni kayıt veya değişiklik yok.")
+            except Exception:
+                st.error("Excel okunamadı. Program_Yukleme sayfasını ve sütun başlıklarını kontrol edin.")
+
+
+if __name__ == "__main__":
+    main()
