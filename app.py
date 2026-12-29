@@ -1465,6 +1465,45 @@ def profit_tax_target(cost, qty, rate, shipping, packaging, other, rates, target
     return None
 
 
+def profit_stopaj(taxes, enabled=True):
+    # Stopaj is an advance income/corporate tax, not an additional expense.
+    stopaj = (taxes["net_sales"] * Decimal("0.01")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP) if enabled else Decimal("0")
+    remaining_tax = max(taxes["income_tax"] - stopaj, Decimal("0"))
+    excess = max(stopaj - taxes["income_tax"], Decimal("0"))
+    cash_after = taxes["pre_tax"] - stopaj - remaining_tax
+    return {"stopaj":stopaj,"remaining_tax":remaining_tax,"excess":excess,"cash_after":cash_after}
+
+
+def profit_target_amount(cost, qty, rate, amount, shipping, packaging, other, rates, target_unit):
+    """Estimated gross unit price for a requested post-tax profit per unit."""
+    from decimal import ROUND_CEILING
+    product_vat, commission_vat, shipping_vat, packaging_vat, other_vat = rates
+    product_cost = (cost * qty).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    fixed = sum((gross-profit_vat_part(gross,vat) for gross,vat in [
+        (product_cost,product_vat),(shipping,shipping_vat),
+        (packaging,packaging_vat),(other,other_vat)
+    ]),Decimal(0))
+    if rate is None:
+        fixed += amount-profit_vat_part(amount,commission_vat)
+    sales_factor=Decimal(100)/(100+product_vat)
+    commission_factor=rate/(100+commission_vat) if rate is not None else Decimal(0)
+    factor=sales_factor-commission_factor
+    if factor<=0:
+        return None
+    goal=target_unit*qty
+    candidate=max(Decimal("0.01"),((fixed+goal/Decimal("0.75"))/(qty*factor)).quantize(Decimal("0.01"),rounding=ROUND_CEILING))
+    # Verify cent-rounded commission, expense VAT, sales VAT and estimated tax.
+    for _ in range(10000):
+        if candidate>Decimal("9999999999.99"):
+            return None
+        r=profit_calculate(cost,candidate,qty,rate,amount,shipping,packaging,other)
+        tax=profit_tax_summary(r,*rates)
+        if tax["after_tax"]>=goal:
+            return candidate
+        candidate+=Decimal("0.01")
+    return None
+
+
 def profit_page(rows):
     st.subheader("Kâr Hesaplama")
     st.caption("KDV dahil fiyatlarla, %25 gelir vergisi varsayımıyla tahmini satış kârı. Bu ekran hiçbir fiyatı veya stoku değiştirmez.")
@@ -1522,7 +1561,7 @@ def profit_page(rows):
     other_text=c.text_input("Diğer kesintiler (KDV dahil TL)",placeholder="0",key=price_key+"_other")
     st.caption("Giderleri siparişin tamamı için gir: kargo, paket, hizmet bedeli, işlem ücreti vb. Olmayan gider için 0 yaz.")
     with st.expander("Gider KDV oranları", expanded=False):
-        st.caption("Alış ve satış KDV'si ürün kartından gelir. İndirime uygun gider faturalarının oranını kontrol et. KDV yoksa veya indirilemeyecekse 0 gir. Komisyon, kargo ve paketleme için %20; diğer giderler için %0 hesap varsayımıdır.")
+        st.caption("Alış ve satış KDV'si ürün kartından gelir. İndirime uygun gider faturalarının oranını kontrol et. KDV yoksa veya indirilemeyecekse 0 gir. Komisyon, kargo, paketleme ve diğer giderler için %20 hesap varsayımıdır.")
         if commission_mode=="Oran (%)" and commission_vat_included=="KDV hariç":
             commission_vat_text=fee_vat_text
             if st.checkbox("Komisyon KDV'si indirilemez",key=price_key+"_commission_no_credit"):
@@ -1532,17 +1571,28 @@ def profit_page(rows):
         a,b,c=st.columns(3)
         shipping_vat_text=a.text_input("Kargo KDV (%)",value="20",key=price_key+"_expense_shipping_vat")
         packaging_vat_text=b.text_input("Paketleme KDV (%)",value="20",key=price_key+"_expense_packaging_vat")
-        other_vat_text=c.text_input("Diğer gider KDV (%)",value="0",key=price_key+"_expense_other_vat")
+        other_vat_text=c.text_input("Diğer gider KDV (%)",value="20",key=price_key+"_expense_other_vat_v2")
+    stopaj_enabled=st.checkbox("Pazaryeri %1 stopaj kesintisi uyguluyor",value=True,key=price_key+"_stopaj")
+    st.caption("Stopaj, KDV hariç satış bedeli üzerinden tahmin edilir ve %25 vergi karşılığından mahsup edilir. Diğer giderlere tekrar ekleme.")
+    st.markdown("#### Hedef satış fiyatı (isteğe bağlı)")
+    target_amount_text=st.text_input("Ürün başına hedef net kâr (TL)",placeholder="Örnek: 10",key=price_key+"_target_net")
     margin_text=""
     if commission_mode=="Oran (%)":
-        margin_text=st.text_input("Vergi sonrası hedef kâr marjı (%) — isteğe bağlı",placeholder="Örnek: 15",key=price_key+"_tax_margin")
-        st.caption("Hedef marj, KDV hariç satış toplamı üzerinden hesaplanır.")
-    inputs=[price_text,shipping_text,packaging_text,other_text,rate_text,fee_vat_text,commission_text]
+        margin_text=st.text_input("Vergi sonrası hedef kâr marjı (%)",placeholder="Örnek: 15",key=price_key+"_tax_margin")
+        st.caption("Hedef marj, KDV hariç satış toplamı üzerinden; hedef net kâr, ürün başına TL olarak hesaplanır.")
+    else:
+        st.caption("Komisyon tutarıyla hedef fiyat hesaplanırsa komisyonun yeni fiyatta aynı TL tutarında kalacağı varsayılır. Fiyata göre değişiyorsa oran seç.")
+    inputs=[shipping_text,packaging_text,other_text,rate_text,fee_vat_text,commission_text]
     if any(not text(v) for v in inputs):
-        st.info("Satış fiyatını ve giderleri doldur; hesap anında görünecek.")
+        st.info("Komisyon ve giderleri doldur; satış fiyatı veya net kâr hedefi ile hesap anında görünecek.")
+        return
+    if not text(price_text) and not text(target_amount_text) and not text(margin_text):
+        st.info("Satış fiyatı veya hedef kâr gir.")
         return
     try:
-        price=profit_decimal(price_text,"Satış fiyatı","9999999999.99")
+        price=profit_decimal(price_text,"Satış fiyatı","9999999999.99") if text(price_text) else None
+        if price==0:
+            price=None
         shipping=profit_decimal(shipping_text,"Kargo")
         packaging=profit_decimal(packaging_text,"Paketleme")
         other=profit_decimal(other_text,"Diğer kesintiler")
@@ -1562,11 +1612,40 @@ def profit_page(rows):
         packaging_vat=profit_decimal(packaging_vat_text,"Paketleme KDV","100")
         other_vat=profit_decimal(other_vat_text,"Diğer gider KDV","100")
         rates=(product_vat,commission_vat,shipping_vat,packaging_vat,other_vat)
-        result=profit_calculate(cost,price,int(qty),rate,amount,shipping,packaging,other)
-        taxes=profit_tax_summary(result,*rates)
+        target_unit=profit_decimal(target_amount_text,"Hedef net kâr","999999999.99") if text(target_amount_text) else None
+        result=profit_calculate(cost,price,int(qty),rate,amount,shipping,packaging,other) if price is not None else None
+        taxes=profit_tax_summary(result,*rates) if result is not None else None
     except ValueError as exc:
         st.error(str(exc))
         return
+    if target_unit is not None or target_margin is not None:
+        st.markdown("#### Hedefe göre önerilen satış fiyatı")
+        if target_unit is not None:
+            suggested=profit_target_amount(cost,int(qty),rate,amount,shipping,packaging,other,rates,target_unit)
+            if suggested is None:
+                st.warning("Bu komisyon ve giderlerle hedef net kâr için geçerli fiyat hesaplanamadı.")
+            else:
+                target_result=profit_calculate(cost,suggested,int(qty),rate,amount,shipping,packaging,other)
+                target_tax=profit_tax_summary(target_result,*rates)
+                target_stopaj=profit_stopaj(target_tax,stopaj_enabled)
+                a,b,c=st.columns(3)
+                a.metric("Satılması gereken birim fiyat (KDV dahil)",purchase_money(suggested))
+                b.metric("Tahmini net kâr / ürün",purchase_money(target_tax["after_tax"]/int(qty)))
+                c.metric("Siparişin tahmini toplam net kârı",purchase_money(target_tax["after_tax"]))
+                st.caption(f"Bu hedef fiyatta tahmini sipariş stopajı: {purchase_money(target_stopaj['stopaj'])}. Satış fiyatı otomatik kaydedilmez.")
+                if target_stopaj["excess"]>0:
+                    st.info(f"Stopaj tahmini vergiyi aştığı için mahsup edilebilecek vergi karşılığı fazlası oluşabilir. Bu siparişte stopaj ve kalan vergi sonrası tahmini nakit: {purchase_money(target_stopaj['cash_after'])}.")
+        if target_margin is not None:
+            target_price=profit_tax_target(cost,int(qty),rate,shipping,packaging,other,rates,target_margin)
+            if target_price is None:
+                st.warning("Bu gider ve komisyonla seçilen vergi sonrası hedef marj için geçerli bir fiyat hesaplanamadı.")
+            else:
+                st.metric(f"%{target_margin:g} vergi sonrası hedef marj için birim satış fiyatı",purchase_money(target_price))
+    if taxes is None:
+        if target_unit is None and target_margin is None:
+            st.info("Pozitif satış fiyatı veya hedef kâr gir.")
+        return
+    stopaj=profit_stopaj(taxes,stopaj_enabled)
     st.markdown("#### Vergi sonrası tahmini satış sonucu")
     a,b,c=st.columns(3)
     a.metric("KDV hariç satış toplamı",purchase_money(taxes["net_sales"]))
@@ -1580,6 +1659,13 @@ def profit_page(rows):
     a.metric("Gelir vergisi tahmini (%25)",purchase_money(taxes["income_tax"]))
     b.metric("Vergi sonrası kâr marjı",f"%{taxes['margin']:.2f}")
     c.metric("KDV dahil satış toplamı",purchase_money(result["turnover"]))
+    a,b,c=st.columns(3)
+    a.metric("Pazaryeri stopajı (%1)" if stopaj_enabled else "Pazaryeri stopajı (kapalı)",purchase_money(stopaj["stopaj"]))
+    b.metric("Mahsup sonrası kalan vergi karşılığı",purchase_money(stopaj["remaining_tax"]))
+    c.metric("Stopaj ve kalan vergi sonrası nakit farkı",purchase_money(stopaj["cash_after"]))
+    if stopaj["excess"]>0:
+        st.caption(f"Bu satıştaki stopaj, tahmini vergi karşılığını {purchase_money(stopaj['excess'])} aşıyor. Bu fark dönem hesabına bağlı vergi alacağıdır; otomatik iade varsayılmaz.")
+    st.caption("Stopaj aynı verginin peşin kesintisidir; net kârdan ikinci kez düşülmez.")
     if taxes["after_tax"]>0:
         st.success("Girilen tutarlara ve %25 vergi varsayımına göre tahmini kâr pozitif.")
     elif taxes["after_tax"]<0:
@@ -1599,12 +1685,6 @@ def profit_page(rows):
         break_even=profit_tax_target(cost,int(qty),rate,shipping,packaging,other,rates,Decimal(0))
         if break_even is not None:
             st.metric("KDV dahil başa baş birim satış fiyatı",purchase_money(break_even))
-        if target_margin is not None:
-            target_price=profit_tax_target(cost,int(qty),rate,shipping,packaging,other,rates,target_margin)
-            if target_price is None:
-                st.warning("Bu gider ve komisyonla seçilen vergi sonrası hedef marj için geçerli bir fiyat hesaplanamadı.")
-            else:
-                st.metric(f"%{target_margin:g} vergi sonrası hedef marj için birim satış fiyatı",purchase_money(target_price))
     st.caption("Yaklaşık hesap: KDV farkı bu satışa ilişkin bir tahmindir; dönem KDV'si veya iade tutarı değildir. Pozitif KDV hariç kârın %25'i vergi karşılığı ayrılmıştır. Gerçek gelir vergisi yıllık matrah, vergi dilimleri ve şirket türüne bağlıdır. Giderler belgeli ve indirime uygun varsayılmıştır. İade, sabit işletme giderleri ve girilmeyen kesintiler dahil değildir.")
 
 
