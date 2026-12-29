@@ -533,6 +533,223 @@ def match_trendyol(rows, entries, barcode_field="Barkod"):
     return result
 
 
+# Birleşik sipariş önizlemesi: sadece GET; veritabanına veya pazaryerine yazmaz.
+ORDER_STORES = {"koza": "Koza Dükkan", "esare": "E Sare Kozmetik"}
+ORDER_STATUS_LABELS = {
+    "Created": "Yeni sipariş", "Picking": "Hazırlanıyor", "Invoiced": "Faturalandı",
+    "Shipped": "Kargoda", "Delivered": "Teslim edildi", "Cancelled": "İptal",
+    "Canceled": "İptal", "UnPacked": "Paket ayrıldı", "UnSupplied": "Tedarik edilemedi",
+    "Returned": "İade", "Undelivered": "Teslim edilemedi",
+    "Awaiting": "Onay bekliyor", "Verified": "Ödeme/onay bekliyor",
+    "Unverified": "Onaylanmadı", "AtCollectionPoint": "Teslim noktasında",
+}
+ORDER_STATUS_GROUPS = {
+    "Tümü": None,
+    "Hazırlanacak": {"Created", "Picking", "Invoiced"},
+    "Kargoda / teslim noktasında": {"Shipped", "AtCollectionPoint"},
+    "Teslim edildi": {"Delivered"},
+    "İptal / iade / tedarik edilemeyen": {
+        "Cancelled", "Canceled", "Returned", "Undelivered", "UnSupplied", "UnPacked",
+    },
+    "Onay bekleyen": {"Awaiting", "Verified", "Unverified"},
+}
+ORDER_TZ = timezone(timedelta(hours=3))
+
+
+def order_value(value):
+    # Sadece beklenen temel API alanları; ham paket veya müşteri bilgisi saklanmaz.
+    return str(value).strip() if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+
+
+def order_int(value):
+    try:
+        if isinstance(value, bool):
+            return None
+        n = int(value)
+        return n if n >= 0 and (isinstance(value, (int, str)) or n == value) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def order_date_label(value):
+    # Trendyol orderDate alanı GMT+3'e kaydırılmış milisaniye cinsindendir.
+    try:
+        ms = int(value)
+        if ms <= 0:
+            return ""
+        return datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return ""
+
+
+def order_safe_package(raw, store):
+    if not isinstance(raw, dict):
+        return None
+    package_id = order_value(raw.get("shipmentPackageId")) or order_value(raw.get("id"))
+    if not package_id:
+        return None
+    order_lines = []
+    raw_lines = raw.get("lines")
+    if not isinstance(raw_lines, list):
+        raw_lines = []
+    for line in raw_lines:
+        if not isinstance(line, dict):
+            continue
+        order_lines.append({
+            "Barkod": order_value(line.get("barcode")),
+            "Ürün adı": order_value(line.get("productName")),
+            "Adet": order_int(line.get("quantity")),
+            "Satır durumu": order_value(line.get("orderLineItemStatusName")),
+        })
+    return {
+        "store": store, "package_id": package_id,
+        "order_no": order_value(raw.get("orderNumber")),
+        "status": order_value(raw.get("shipmentPackageStatus")) or order_value(raw.get("status")),
+        "date": order_date_label(raw.get("orderDate")),
+        "lines": order_lines,
+    }
+
+
+def fetch_combined_orders(store, start_ms, end_ms):
+    # Paket kimlikleri yalnızca aynı mağaza içinde tekilleştirilir.
+    packages = {}
+    warnings = []
+    size = 200
+    expected_total = None
+    reached_end = False
+    for page_number in range(50):
+        try:
+            data = trendyol_get("orders", {
+                "startDate": start_ms, "endDate": end_ms,
+                "page": page_number, "size": size,
+                "orderByField": "PackageLastModifiedDate", "orderByDirection": "DESC",
+            }, store)
+        except ValueError as exc:
+            warnings.append(str(exc))
+            break
+        except Exception:
+            warnings.append("Sipariş yanıtı alınamadı.")
+            break
+        expected_total = order_int(data.get("totalElements"))
+        total_pages = order_int(data.get("totalPages"))
+        content = data["content"]
+        added = 0
+        for raw in content:
+            p = order_safe_package(raw, store)
+            if p is None:
+                if "Bazı paketlerin kimliği okunamadı." not in warnings:
+                    warnings.append("Bazı paketlerin kimliği okunamadı.")
+                continue
+            if p["package_id"] not in packages:
+                packages[p["package_id"]] = p
+                added += 1
+            elif "Sorgu sırasında tekrarlanan paket bulundu; listeyi yenileyerek kontrol edin." not in warnings:
+                warnings.append("Sorgu sırasında tekrarlanan paket bulundu; listeyi yenileyerek kontrol edin.")
+        if total_pages is not None and page_number + 1 >= total_pages:
+            reached_end = True
+            break
+        if not content or (total_pages is None and len(content) < size):
+            reached_end = True
+            break
+        if not added:
+            warnings.append("Sonraki sayfada yeni paket bulunamadı; sorgu durduruldu.")
+            break
+    if not reached_end and not warnings:
+        warnings.append("Sayfa sınırına ulaşıldı. Daha kısa bir tarih aralığı seçin.")
+    if expected_total is not None and len(packages) != expected_total:
+        warnings.append("Gelen benzersiz paket sayısı API'nin bildirdiği toplamla aynı değil.")
+    return list(packages.values()), warnings
+
+
+def combined_order_entries(packages, rows):
+    entries = []
+    for p in packages:
+        for line in p["lines"] or [{"Barkod": "", "Ürün adı": "", "Adet": None, "Satır durumu": ""}]:
+            entries.append({
+                "Mağaza": ORDER_STORES[p["store"]],
+                "Sipariş no": p["order_no"], "Paket no": p["package_id"],
+                "Sipariş tarihi": p["date"],
+                "Paket durumu": ORDER_STATUS_LABELS.get(p["status"], p["status"] or "Bilinmiyor"),
+                **line,
+                "Satır durumu": ORDER_STATUS_LABELS.get(line["Satır durumu"], line["Satır durumu"]),
+            })
+    return match_trendyol(rows, entries)
+
+
+def combined_orders_page(rows):
+    st.subheader("Siparişler")
+    st.info("Sadece okuma modu. Siparişler ortak depo ile barkod üzerinden karşılaştırılır. Hiçbir stok veya fiyat değiştirilmez.")
+    stores = st.multiselect("Mağazalar", list(ORDER_STORES), default=list(ORDER_STORES),
+                            format_func=lambda key: ORDER_STORES[key], key="combined_orders_stores")
+    current = datetime.now(ORDER_TZ)
+    today = current.date()
+    a, b = st.columns(2)
+    start = a.date_input("Başlangıç", today - timedelta(days=6), min_value=today - timedelta(days=29),
+                         max_value=today, key="combined_orders_start")
+    end = b.date_input("Bitiş", today, min_value=today - timedelta(days=29),
+                       max_value=today, key="combined_orders_end")
+    valid = bool(stores) and start <= end and (end - start).days <= 13
+    if not valid:
+        st.warning("En az bir mağaza ve en fazla 14 günlük geçerli tarih aralığı seçin.")
+    st.caption("Sorgu aralığı Trendyol API'sine gönderilir; bu aralıkta güncellenen eski siparişler de gelebilir.")
+    signature = (tuple(stores), start.isoformat(), end.isoformat())
+    if st.button("Siparişleri getir / yenile", type="primary", disabled=not valid):
+        st.session_state.pop("combined_orders_result", None)
+        start_dt = datetime.combine(start, datetime.min.time(), tzinfo=ORDER_TZ)
+        end_dt = min(datetime.combine(end + timedelta(days=1), datetime.min.time(), tzinfo=ORDER_TZ)
+                     - timedelta(milliseconds=1), current)
+        all_packages = []
+        status = {}
+        for store in stores:
+            with st.spinner(f"{ORDER_STORES[store]} siparişleri getiriliyor..."):
+                packages, warnings = fetch_combined_orders(store, int(start_dt.timestamp() * 1000),
+                                                           int(end_dt.timestamp() * 1000))
+            all_packages.extend(packages)
+            status[store] = (len(packages), warnings)
+        st.session_state["combined_orders_result"] = (
+            signature, all_packages, status, datetime.now(ORDER_TZ).strftime("%d.%m.%Y %H:%M"),
+        )
+    saved = st.session_state.get("combined_orders_result")
+    if not valid or not saved or saved[0] != signature:
+        st.caption("Seçilen mağaza ve tarihler için siparişleri getir.")
+        return
+    _, packages, status, fetched_at = saved
+    st.caption(f"Son sorgu: {fetched_at} · Türkiye saati")
+    for store, (count, warnings) in status.items():
+        if warnings:
+            st.warning(f"{ORDER_STORES[store]}: {count} paket alındı. Sonuç eksik olabilir. " + " ".join(warnings))
+        else:
+            st.success(f"{ORDER_STORES[store]}: {count} paket alındı.")
+    group = st.selectbox("Sipariş durumu", list(ORDER_STATUS_GROUPS), key="combined_orders_group")
+    query = st.text_input("Sipariş no, barkod veya ürün adı ara", key="combined_orders_search").strip().casefold()
+    selected_statuses = ORDER_STATUS_GROUPS[group]
+    shown_packages = [p for p in packages if selected_statuses is None or p["status"] in selected_statuses]
+    if query:
+        shown_packages = [p for p in shown_packages if query in p["order_no"].casefold()
+                          or query in p["package_id"].casefold()
+                          or any(query in line["Barkod"].casefold() or query in line["Ürün adı"].casefold()
+                                 for line in p["lines"])]
+    shown_packages.sort(key=lambda p: (p["date"], p["order_no"]), reverse=True)
+    entries = combined_order_entries(shown_packages, rows)
+    only_unmatched = st.checkbox("Sadece eşleşmeyen barkodlar", key="combined_orders_unmatched")
+    if only_unmatched:
+        entries = [e for e in entries if e["Eşleşme"] != "Eşleşti"]
+    order_keys = {(e["Mağaza"], e["Sipariş no"] or e["Paket no"]) for e in entries}
+    package_keys = {(e["Mağaza"], e["Paket no"]) for e in entries}
+    a, b, c = st.columns(3)
+    a.metric("Sipariş", len(order_keys))
+    b.metric("Paket", len(package_keys))
+    c.metric("Gösterilen ürün adedi", sum(e["Adet"] or 0 for e in entries))
+    st.caption("Adetler seçilen durumları içerir; bu rakam stoktan düşülecek miktar değildir.")
+    if entries:
+        st.dataframe(pd.DataFrame(entries), hide_index=True, use_container_width=True)
+        unmatched = sum(e["Eşleşme"] != "Eşleşti" for e in entries)
+        if unmatched:
+            st.warning(f"{unmatched} satırda barkod eşleşmesi yok veya birden fazla ürün var. Otomatik işlem yapılmaz.")
+    else:
+        st.info("Bu seçime ait sipariş bulunamadı.")
+
+
 def trendyol_page(rows):
     st.subheader("Trendyol mağazaları")
     store=st.radio("Mağaza seç", ["koza","esare"], format_func=lambda x:
@@ -1909,11 +2126,11 @@ def main():
 
     st.title("📦 Koza Dükkan")
     st.caption("Stok ve ürün yönetimi · 10 pazaryeri · 11 satış kanalı")
-    st.info("Pazaryeri API bağlantıları henüz kurulmadı. Buradaki değişiklikler yalnızca merkezi veritabanına kaydedilir.")
+    st.info("Trendyol sipariş bağlantıları yalnızca okuma modunda. Otomatik stok eşitleme kapalı; değişiklikler merkezi veritabanına kaydedilir.")
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Kâr Hesaplama",
-                            "Stok Yönetimi", "Stok Hareketleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Trendyol"], horizontal=True, label_visibility="collapsed")
+                            "Stok Yönetimi", "Stok Hareketleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol"], horizontal=True, label_visibility="collapsed")
     actor=st.sidebar.selectbox("İşlem yapan kişi",["","zuhal","murat"],
                                format_func=lambda k:STOCK_ACTORS.get(k,"Kişi seç"),
                                key="koza_stock_actor")
@@ -2046,6 +2263,9 @@ def main():
 
     elif page == "Depo Sayımı":
         count_v2_page(sb, rows)
+
+    elif page == "Siparişler":
+        combined_orders_page(rows)
 
     elif page == "Trendyol":
         trendyol_page(rows)
