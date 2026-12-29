@@ -216,6 +216,8 @@ def pick_product(rows, key):
 def conditional_update(sb, original, fields):
     if not fields:
         return True
+    if isinstance(sb,StockAuditClient) and "stock" in fields:
+        return sb.audited_update(original,fields)
     q = sb.table("products").update({**fields, "updated_at": now()}).eq("sku", original["sku"])
     # Aynı ürün başka oturumda güncellenmişse eski değerle üzerine yazma.
     if original.get("updated_at") is None:
@@ -317,10 +319,13 @@ def apply_import(sb, inserts, updates):
     for start in range(0, len(inserts), 100):
         batch = [{**r, "updated_at": now()} for r in inserts[start:start+100]]
         # insert, upsert değil: mevcut SKU yanlışlıkla üzerine yazılmaz.
-        result = sb.table("products").insert(batch).execute()
-        if not result.data or len(result.data) != len(batch):
-            raise RuntimeError("Yeni kayıt sayısı doğrulanamadı.")
-        inserted += len(batch)
+        if isinstance(sb,StockAuditClient):
+            inserted += sb.audited_insert(batch)
+        else:
+            result = sb.table("products").insert(batch).execute()
+            if not result.data or len(result.data) != len(batch):
+                raise RuntimeError("Yeni kayıt sayısı doğrulanamadı.")
+            inserted += len(batch)
     for previous, fields in updates:
         if conditional_update(sb, previous, fields):
             updated += 1
@@ -402,11 +407,14 @@ def product_form(sb, rows, original=None):
                 else:
                     st.info("Değişiklik yok.")
             else:
-                result = sb.table("products").insert({**defaults(), **data, "sku": sku_value,
-                                                       "stock": int(stock), "updated_at": now()}).execute()
-                if not result.data:
-                    st.error("Kayıt doğrulanamadı. Ürün listesini kontrol edin.")
-                    return
+                record={**defaults(), **data, "sku":sku_value,"stock":int(stock),"updated_at":now()}
+                if isinstance(sb,StockAuditClient):
+                    sb.audited_insert([record])
+                else:
+                    result=sb.table("products").insert(record).execute()
+                    if not result.data:
+                        st.error("Kayıt doğrulanamadı. Ürün listesini kontrol edin.")
+                        return
                 st.session_state["notice"] = "Yeni ürün kaydedildi."
                 st.rerun()
         except ValueError as exc:
@@ -1720,31 +1728,69 @@ STOCK_WRITE_PAGES = {
 }
 
 
-@st.cache_resource
-def get_stock_audit_client(actor,source):
-    """Separate immutable client options per actor and write source."""
-    from supabase.lib.client_options import ClientOptions
-    if actor not in STOCK_ACTORS or source not in STOCK_SOURCES:
-        raise ValueError("İşlem yapan kişi veya işlem kaynağı tanımlı değil.")
-    return create_client(st.secrets["SUPABASE_URL"],st.secrets["SUPABASE_SECRET_KEY"],
-                         options=ClientOptions(headers={"x-koza-actor":actor,
-                                                        "x-koza-stock-source":source},
-                                               auto_refresh_token=False,persist_session=False))
+def audit_scalar(data):
+    if isinstance(data,list) and len(data)==1:
+        data=data[0]
+    if isinstance(data,str):
+        try:
+            return json.loads(data)
+        except (ValueError,TypeError):
+            return data
+    return data
+
+
+class StockAuditClient:
+    """Explicit transaction-local actor/source parameters, no custom HTTP headers."""
+    def __init__(self,client,actor,source):
+        self.client=client
+        self.actor=actor
+        self.source=source
+
+    def __getattr__(self,name):
+        return getattr(self.client,name)
+
+    def rpc(self,name,params=None,*args,**kwargs):
+        if name=="koza_purchase_receive":
+            return self.client.rpc("koza_audit_purchase_receive",
+                                   {**(params or {}),"p_actor":self.actor},*args,**kwargs)
+        if name=="koza_count_v2_apply":
+            return self.client.rpc("koza_audit_count_apply",
+                                   {**(params or {}),"p_actor":self.actor},*args,**kwargs)
+        if params is None:
+            return self.client.rpc(name,*args,**kwargs)
+        return self.client.rpc(name,params,*args,**kwargs)
+
+    def audited_update(self,original,fields):
+        data=self.client.rpc("koza_audit_update_product",{
+            "p_actor":self.actor,"p_source":self.source,"p_sku":original["sku"],
+            "p_expected_stock":int(original.get("stock") or 0),
+            "p_expected_updated_at":original.get("updated_at"),"p_fields":fields
+        }).execute().data
+        return audit_scalar(data) is True
+
+    def audited_insert(self,rows):
+        data=self.client.rpc("koza_audit_insert_products",{
+            "p_actor":self.actor,"p_source":self.source,"p_rows":rows
+        }).execute().data
+        if audit_scalar(data)!=len(rows):
+            raise RuntimeError("Yeni kayıt sayısı doğrulanamadı.")
+        return len(rows)
 
 
 def stock_audit_client(actor,source):
-    """Verify that PostgREST sees the headers before permitting a stock write."""
-    client=get_stock_audit_client(actor,source)
-    checked=st.session_state.setdefault("stock_audit_verified",set())
+    """Safe RPC verification; setting is repeated inside every actual write."""
+    if actor not in STOCK_ACTORS or source not in STOCK_SOURCES:
+        raise ValueError("İşlem yapan kişi veya işlem kaynağı tanımlı değil.")
+    client=get_supabase()
+    checked=st.session_state.setdefault("stock_audit_rpc_verified",set())
     key=(actor,source)
     if key not in checked:
-        result=client.rpc("koza_stock_audit_context").execute().data
-        if isinstance(result,list) and len(result)==1:
-            result=result[0]
+        result=audit_scalar(client.rpc("koza_stock_audit_set",{"p_actor":actor,"p_source":source}).execute().data)
         if not isinstance(result,dict) or result.get("actor")!=STOCK_ACTORS[actor] or result.get("source")!=STOCK_SOURCES[source]:
             raise ValueError("İşlem yapan kişi doğrulanamadı.")
         checked.add(key)
-    return client
+    return StockAuditClient(client,actor,source)
+
 
 
 def stock_movement_frame(records):
@@ -1878,8 +1924,9 @@ def main():
             return
         try:
             sb=stock_audit_client(actor,STOCK_WRITE_PAGES[page])
-        except Exception:
-            st.error("İşlem yapan kişi doğrulanamadı. Stok Hareketleri SQL kurulumunu kontrol et. Stok değişikliği yapılmadı.")
+        except Exception as exc:
+            code=re.sub(r"[^A-Za-z0-9_-]","",str(getattr(exc,"code","") or type(exc).__name__))[:40]
+            st.error(f"İşlem yapan kişi doğrulanamadı. Stok değişikliği yapılmadı. Kontrol kodu: {code}")
             return
     low = df[df["stock"].fillna(0) <= df["min_stock"].fillna(2)]
 
@@ -1983,8 +2030,9 @@ def main():
                             movement_source={"Stok girişi":"manual_in","Stok çıkışı":"manual_out","Stok düzeltme":"manual_adjust"}[operation]
                             try:
                                 movement_client=stock_audit_client(actor,movement_source)
-                            except Exception:
-                                st.error("İşlem yapan kişi doğrulanamadı; stok değiştirilmedi.")
+                            except Exception as exc:
+                                code=re.sub(r"[^A-Za-z0-9_-]","",str(getattr(exc,"code","") or type(exc).__name__))[:40]
+                                st.error(f"İşlem yapan kişi doğrulanamadı; stok değiştirilmedi. Kontrol kodu: {code}")
                                 return
                             save_change(movement_client, item, {"stock": target}, f"Stok güncellendi: {current} → {target} adet.")
                         except ValueError as exc:
