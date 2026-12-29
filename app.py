@@ -41,6 +41,11 @@ def get_df(sb):
         "n11": "N11 Fiyatı",
         "amazon": "Amazon Fiyatı",
         "pttavm": "PTT AVM Fiyatı",
+"pazarama": "Pazarama Fiyatı",
+"ecza1": "Ecza1 Fiyatı",
+"farmazon": "Farmazon Fiyatı",
+"ciceksepeti": "ÇiçekSepeti Fiyatı",
+"shopier": "Shopier Fiyatı",
         "min_stock": "Minimum Stok",
         "description": "Açıklama"
     }
@@ -65,6 +70,11 @@ def import_excel(file, sb):
         "n11": ["N11 Fiyatı", "N11 satış fiyatı"],
         "amazon": ["Amazon Fiyatı", "Amazon satış fiyatı"],
         "pttavm": ["PTT AVM Fiyatı", "PTT AVM satış fiyatı"],
+"pazarama": ["Pazarama Fiyatı"],
+"ecza1": ["Ecza1 Fiyatı"],
+"farmazon": ["Farmazon Fiyatı"],
+"ciceksepeti": ["ÇiçekSepeti Fiyatı"],
+"shopier": ["Shopier Fiyatı"],,
         "min_stock": ["Minimum Stok", "Minimum stok uyarısı"],
         "description": ["Açıklama", "Ürün açıklaması"]
     }
@@ -112,6 +122,11 @@ def import_excel(file, sb):
             "n11": num(val(row, "n11"), 0) if val(row, "n11") else None,
             "amazon": num(val(row, "amazon"), 0) if val(row, "amazon") else None,
             "pttavm": num(val(row, "pttavm"), 0) if val(row, "pttavm") else None,
+"pazarama": num(val(row, "pazarama"), 0) if val(row, "pazarama") else None,
+"ecza1": num(val(row, "ecza1"), 0) if val(row, "ecza1") else None,
+"farmazon": num(val(row, "farmazon"), 0) if val(row, "farmazon") else None,
+"ciceksepeti": num(val(row, "ciceksepeti"), 0) if val(row, "ciceksepeti") else None,
+"shopier": num(val(row, "shopier"), 0) if val(row, "shopier") else None,
             "min_stock": int(num(val(row, "min_stock"), 2)),
             "description": val(row, "description"),
             "updated_at": datetime.now(timezone.utc).isoformat()
@@ -165,7 +180,33 @@ with t2:
             lambda s: s.str.contains(q, case=False, na=False)
         ).any(axis=1)]
 
-    st.dataframe(shown, use_container_width=True, hide_index=True)
+        st.dataframe(
+        shown.drop(columns=["updated_at"], errors="ignore").rename(columns={
+            "sku": "Ürün Kodu",
+            "barcode": "Barkod",
+            "name": "Ürün Adı",
+            "variant": "Varyant",
+            "brand": "Marka",
+            "category": "Kategori",
+            "stock": "Merkez Stok",
+            "cost": "Alış Fiyatı",
+            "vat": "KDV (%)",
+            "trendyol": "Trendyol Fiyatı",
+            "hepsiburada": "Hepsiburada Fiyatı",
+            "n11": "N11 Fiyatı",
+            "amazon": "Amazon Fiyatı",
+            "pttavm": "PTT AVM Fiyatı",
+            "pazarama": "Pazarama Fiyatı",
+            "ecza1": "Ecza1 Fiyatı",
+            "farmazon": "Farmazon Fiyatı",
+            "ciceksepeti": "ÇiçekSepeti Fiyatı",
+            "shopier": "Shopier Fiyatı",
+            "min_stock": "Minimum Stok",
+            "description": "Açıklama"
+        }),
+        use_container_width=True,
+        hide_index=True
+    )
 
     st.download_button(
         "Ürün listesini CSV indir",
