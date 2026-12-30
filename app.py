@@ -2763,7 +2763,7 @@ def hb_test_create_panel():
                 try:
                     items, _ = hb_test_extract(hb_test_get("orders", 0, 50), "orders")
                     matches = [r for r in hb_test_order_rows(items)
-                               if str(r.get("Sipariş no")) == order_number]
+                               if hb_test_order_key(r.get("Sipariş no")) == hb_test_order_key(order_number)]
                     if matches:
                         st.success("Test siparişi Hepsiburada API listesinden doğrulandı.")
                         st.dataframe(pd.DataFrame(matches), hide_index=True, use_container_width=True)
@@ -2789,9 +2789,203 @@ def hb_test_create_panel():
         st.rerun()
 
 
+# Hepsiburada test paketleme: yalnız sabit SIT servisleri.
+HB_TEST_PACKAGE_BASE = "https://oms-external-sit.hepsiburada.com"
+HB_TEST_PACKAGE_PATH = "/packages/merchantid/"
+
+
+def hb_test_order_key(value):
+    # API, 9 haneli test siparişini başına 0 ekleyerek döndürebilir.
+    s = str(value).strip() if value is not None else ""
+    return (s.lstrip("0") or "0") if re.fullmatch(r"[0-9]{1,20}", s) else None
+
+
+def hb_test_package_api(kind, line_id=None):
+    merchant_id, secret_key, user_agent = hb_test_config()
+    if kind in ("peers", "pack"):
+        try:
+            line_id = str(uuid.UUID(str(line_id)))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Geçerli test satır ID bilgisi yok.") from None
+    method, body = "GET", None
+    if kind == "peers":
+        path = "/lineitems/merchantid/" + merchant_id + "/packageablewith/lineitemid/" + line_id
+    elif kind == "pack":
+        path = HB_TEST_PACKAGE_PATH + merchant_id
+        method = "POST"
+        body = json.dumps({"lineItemRequests": [{"id": line_id, "quantity": 1}]}).encode("utf-8")
+    elif kind == "packages":
+        path = HB_TEST_PACKAGE_PATH + merchant_id + "?" + urlencode({"limit": 10, "offset": 0})
+    else:
+        raise ValueError("Yetkisiz test işlemi.")
+    token = base64.b64encode((merchant_id + ":" + secret_key).encode("utf-8")).decode("ascii")
+    req = Request(HB_TEST_PACKAGE_BASE + path, method=method, data=body, headers={
+        "Authorization": "Basic " + token, "User-Agent": user_agent,
+        "Accept": "application/json", "Content-Type": "application/json",
+    })
+    try:
+        with build_opener(NoRedirect()).open(req, timeout=25) as response:
+            status = int(response.status)
+            if not 200 <= status < 300:
+                raise ValueError(f"Test servisi HTTP {status} döndürdü.")
+            if kind == "pack":
+                # Başarı paket listesi üzerinden ayrı doğrulanır; ham yanıt gösterilmez.
+                return status, None
+            raw = response.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                raise ValueError("Test yanıtı izin verilen boyutu aştı.")
+            return status, json.loads(raw) if raw else ([] if status == 204 else None)
+    except HTTPError as exc:
+        if kind == "peers" and exc.code == 404:
+            # Resmi dokümana göre birlikte paketlenebilecek başka kalem yok.
+            return 404, []
+        raise ValueError(f"Test paketleme servisi HTTP {int(exc.code)} döndürdü. Paket durumunu kontrol et.") from None
+    except (URLError, TimeoutError, OSError):
+        raise ValueError("Test isteğinin sonucu doğrulanamadı. Yazma isteğini yeniden göndermeden paket listesini kontrol et.") from None
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("Test okuma servisi beklenen JSON yanıtını vermedi.") from None
+
+
+def hb_test_package_list(payload, keys):
+    if isinstance(payload, list) and all(isinstance(r, dict) for r in payload):
+        return payload
+    if isinstance(payload, dict):
+        for key in keys:
+            value = hb_test_field(payload, key)
+            if isinstance(value, list) and all(isinstance(r, dict) for r in value):
+                return value
+            if isinstance(value, dict):
+                for k in keys:
+                    inner = hb_test_field(value, k)
+                    if isinstance(inner, list) and all(isinstance(r, dict) for r in inner):
+                        return inner
+    raise ValueError("Test paket yanıtı liste olarak doğrulanamadı.")
+
+
+def hb_test_pack_open_line(order_number):
+    target = hb_test_order_key(order_number)
+    if not target or target == "0":
+        raise ValueError("Geçerli test sipariş numarasını gir.")
+    items, _ = hb_test_extract(hb_test_get("orders", 0, 50), "orders")
+    candidates = [r for r in hb_test_order_rows(items) if hb_test_order_key(r.get("Sipariş no")) == target]
+    if len(candidates) != 1:
+        raise ValueError("İlk 50 açık test kaydında tek bir eşleşen sipariş bulunamadı. Paketleme yapılmadı.")
+    row = candidates[0]
+    if (row.get("HB SKU") != HB_TEST_SAMPLE_SKU or str(row.get("Adet")) != "1"
+            or str(row.get("Durum") or "").lower() != "open"):
+        raise ValueError("Yalnızca doğrulanmış tek adetlik açık örnek test siparişi paketlenebilir.")
+    try:
+        line_id = str(uuid.UUID(str(row.get("Satır ID"))))
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("Test sipariş satır kimliği geçersiz.") from None
+    # Listeleme servisi satıcıya özgüdür. Varsa paketleme yetkisi işaretini kontrol et.
+    merchant_id, _, _ = hb_test_config()
+    for item in items:
+        inner = hb_test_field(item, "items", "orderItems", "lines")
+        for raw in inner if isinstance(inner, list) and inner else [item]:
+            if str(hb_test_scalar(raw, "id", "lineItemId", "orderLineItemId")).lower() == line_id.lower():
+                if hb_test_field(raw, "canCreatePackage") is False:
+                    raise ValueError("API bu test kaleminin paketlenemeyeceğini bildirdi.")
+                reported_merchant = hb_test_scalar(raw, "merchantId")
+                if reported_merchant and str(reported_merchant).lower() != merchant_id.lower():
+                    raise ValueError("Test satıcısı eşleşmedi. Paketleme yapılmadı.")
+    _, peer_payload = hb_test_package_api("peers", line_id)
+    peers = hb_test_package_list(peer_payload, ("lineItems", "items", "data", "result", "content"))
+    if peers:
+        raise ValueError("Bu test siparişinde başka paketlenebilir kalemler var. Güvenlik için toplu paketleme yapılmadı.")
+    return {"order": str(row["Sipariş no"]), "line_id": line_id, "sku": row["HB SKU"], "quantity": 1}
+
+
+def hb_test_package_verify(order_number, line_id):
+    _, payload = hb_test_package_api("packages")
+    packages = hb_test_package_list(payload, ("packages", "items", "content", "data", "result"))
+    hits = []
+    for pack in packages:
+        lines = hb_test_field(pack, "items", "lineItems")
+        if not isinstance(lines, list):
+            continue
+        for line in lines:
+            if isinstance(line, dict) and str(hb_test_scalar(line, "lineItemId", "id")).lower() == line_id.lower():
+                line_order = hb_test_scalar(line, "orderNumber", "orderNo")
+                if line_order is not None and hb_test_order_key(line_order) != hb_test_order_key(order_number):
+                    continue
+                hits.append({
+                    "Sipariş no": line_order or order_number,
+                    "Paket no": hb_test_scalar(pack, "packageNumber"),
+                    "Kargo barkodu": hb_test_scalar(pack, "barcode"),
+                    "Durum": hb_test_scalar(pack, "status"),
+                    "Adet": hb_test_scalar(line, "quantity"),
+                })
+    return hits
+
+
+def hb_test_package_panel():
+    st.subheader("Test siparişini paketle")
+    st.info("Yalnızca SIT hesabındaki tek adetlik örnek sipariş paketlenir. Gerçek kargo, fatura ve merkez stok değişmez.")
+    attempted = st.session_state.get("hb_pack_attempt")
+    if attempted:
+        st.write("Test sipariş no: " + attempted["order"])
+        if st.session_state.get("hb_pack_status"):
+            st.success(f"Test paketleme isteği HTTP {st.session_state['hb_pack_status']} ile kabul edildi.")
+        if st.session_state.get("hb_pack_error"):
+            st.warning(st.session_state["hb_pack_error"])
+        if st.button("Test paketini listeden doğrula", key="hb_pack_verify"):
+            try:
+                hits = hb_test_package_verify(attempted["order"], attempted["line_id"])
+                if hits:
+                    st.success("Test paketi Hepsiburada API listesinden doğrulandı.")
+                    st.dataframe(pd.DataFrame(hits), hide_index=True, use_container_width=True)
+                else:
+                    st.warning("İlk 10 test paketinde henüz bulunamadı. Yeniden paketleme yapmadan daha sonra doğrula.")
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("Test paket listesi doğrulanamadı.")
+        st.caption("Bu oturumda aynı paketleme isteği yeniden gönderilmez.")
+        return
+    order_number = st.text_input("Test sipariş numarası", value=str(st.session_state.get("hb_create_number", "")),
+                                 key="hb_pack_number", placeholder="Test sipariş numarası")
+    if st.button("Test siparişini kontrol et", key="hb_pack_check"):
+        st.session_state.pop("hb_pack_preview", None)
+        try:
+            preview = hb_test_pack_open_line(order_number)
+            st.session_state["hb_pack_preview"] = preview
+        except ValueError as exc:
+            st.error(str(exc))
+        except Exception:
+            st.error("Test siparişi kontrol edilemedi.")
+    preview = st.session_state.get("hb_pack_preview")
+    if not preview or hb_test_order_key(preview["order"]) != hb_test_order_key(order_number):
+        return
+    st.success("Açık test siparişi ve paketlenebilir kalem doğrulandı.")
+    st.write("Sipariş: " + preview["order"] + " · " + preview["sku"] + " · Adet: 1")
+    confirm = st.checkbox("Sadece bu test siparişini, 1 adet olarak paketlemeyi onaylıyorum.", key="hb_pack_confirm")
+    if st.button("Test paketini oluştur", type="primary", disabled=not confirm, key="hb_pack_submit"):
+        try:
+            current = hb_test_pack_open_line(order_number)
+            if current != preview:
+                raise ValueError("Test siparişi değişmiş. Önce yeniden kontrol et.")
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        except Exception:
+            st.error("Test siparişi tekrar doğrulanamadı. Paketleme gönderilmedi.")
+            return
+        st.session_state["hb_pack_attempt"] = current
+        with st.spinner("Yalnızca SIT test paketi oluşturuluyor..."):
+            try:
+                status, _ = hb_test_package_api("pack", current["line_id"])
+                st.session_state["hb_pack_status"] = status
+            except ValueError as exc:
+                st.session_state["hb_pack_error"] = str(exc)
+            except Exception:
+                st.session_state["hb_pack_error"] = "Test paketleme sonucu belirsiz. Tekrar göndermeden paket listesini kontrol et."
+        st.rerun()
+
+
 def hepsiburada_test_page():
     st.subheader("Hepsiburada Test Entegrasyonu")
-    st.info("TEST (SIT) · Listeleme ve onaylı test siparişi. Canlı mağaza, fiyatlar, siparişler ve merkez stoklar değişmez.")
+    st.info("TEST (SIT) · Listeleme, onaylı test siparişi ve test paketleme. Canlı mağaza, fiyatlar, siparişler ve merkez stoklar değişmez.")
     try:
         hb_test_config()
         st.caption("Test bağlantı bilgileri tanımlı. API anahtarları gösterilmez.")
@@ -2799,10 +2993,13 @@ def hepsiburada_test_page():
         st.warning(str(exc))
         return
 
-    mode = st.radio("Test işlemi", ["Test envanterini listele", "Test siparişlerini listele", "Test siparişi oluştur"],
+    mode = st.radio("Test işlemi", ["Test envanterini listele", "Test siparişlerini listele", "Test siparişi oluştur", "Test siparişini paketle"],
                     horizontal=True, key="hb_test_mode")
     if mode == "Test siparişi oluştur":
         hb_test_create_panel()
+        return
+    if mode == "Test siparişini paketle":
+        hb_test_package_panel()
         return
     kind = "listings" if mode == "Test envanterini listele" else "orders"
     a, b = st.columns(2)
