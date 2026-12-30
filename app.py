@@ -2738,6 +2738,114 @@ def hepsiburada_test_page():
     st.caption("Katalog gönderimi, test stok/fiyat güncellemesi ve test siparişi oluşturma sonraki aşamada açılacaktır. Bu sürümde yazma işlemi yoktur.")
 
 
+# Bizim Hesap: yalnızca resmi dokümandaki okuma servisleri.
+# https://apidocs.bizimhesap.com/products
+# https://apidocs.bizimhesap.com/warehouses
+BIZIMHESAP_READ_URLS = {
+    "products": "https://bizimhesap.com/api/b2b/products",
+    "warehouses": "https://bizimhesap.com/api/b2b/warehouses",
+}
+# Bu değer resmi API dokümanında herkese açık olarak yayımlanmıştır.
+BIZIMHESAP_DOCUMENTED_KEY = "BZMHB2B724018943908D0B82491F203F"
+
+
+def bizimhesap_read_token():
+    # FirmID'nin Token başlığında geçerli olup olmadığı test edilmelidir.
+    # Destek ayrı bir okuma tokeni verirse o değer kullanılabilir.
+    try:
+        value = st.secrets.get("BIZIMHESAP_READ_TOKEN") or st.secrets["BIZIMHESAP_FIRM_ID"]
+    except Exception:
+        raise ValueError("Streamlit Secrets bölümünde BIZIMHESAP_FIRM_ID tanımlı olmalıdır.") from None
+    if not isinstance(value, str) or not value.strip() or len(value) > 1024 or any(c in value for c in "\r\n"):
+        raise ValueError("Bizim Hesap bağlantı bilgisi geçersiz. Secrets bölümünü kontrol et.")
+    return value.strip()
+
+
+def bizimhesap_read_count(payload, kind):
+    # API hatasını başarı olarak göstermemek için yalnızca açık liste yanıtları kabul edilir.
+    if isinstance(payload, list):
+        if not all(isinstance(x, dict) for x in payload):
+            raise ValueError("Okuma servisi beklenen liste biçimini döndürmedi.")
+        return len(payload)
+    if not isinstance(payload, dict):
+        raise ValueError("Okuma servisi beklenen yanıt biçimini döndürmedi.")
+    data = {str(k).lower(): v for k, v in payload.items()}
+    if data.get("error") not in (None, "", False, [], {}) or data.get("errors") not in (None, "", False, [], {}) or data.get("success") is False or data.get("issuccess") is False:
+        raise ValueError("Bizim Hesap okuma işlemini onaylamadı. FirmID'nin okuma tokeni olup olmadığını destek ekibiyle doğrula.")
+    for key in (kind, "data", "items", "result", "records", "list"):
+        if isinstance(data.get(key), list):
+            return bizimhesap_read_count(data[key], kind)
+        if isinstance(data.get(key), dict):
+            nested = {str(k).lower(): v for k, v in data[key].items()}
+            if any(isinstance(nested.get(k), list) for k in (kind, "items", "records", "list")):
+                return bizimhesap_read_count(data[key], kind)
+    raise ValueError("Sunucu yanıt verdi fakat liste sonucu doğrulanamadı. Yanıt biçimi kontrol edilmeli.")
+
+
+def bizimhesap_read(kind):
+    if kind not in BIZIMHESAP_READ_URLS:
+        raise ValueError("Desteklenmeyen okuma işlemi.")
+    token = bizimhesap_read_token()
+    req = Request(BIZIMHESAP_READ_URLS[kind], method="GET", headers={
+        "Key": BIZIMHESAP_DOCUMENTED_KEY,
+        "Token": token,
+        "Accept": "application/json",
+    })
+    try:
+        # Kimlik bilgileri farklı bir adrese gönderilmemelidir.
+        with build_opener(NoRedirect()).open(req, timeout=25) as response:
+            if response.status != 200:
+                raise ValueError("Okuma servisi başarılı HTTP yanıtı vermedi.")
+            raw = response.read(16 * 1024 * 1024 + 1)
+            if len(raw) > 16 * 1024 * 1024:
+                raise ValueError("Yanıt izin verilen boyutu aştı. Hiçbir kayıt değiştirilmedi.")
+    except HTTPError as exc:
+        status = int(exc.code)
+        if status in (401, 403):
+            raise ValueError(f"Okuma yetkisi doğrulanamadı (HTTP {status}). Bizim Hesap desteğinden okuma tokeni ve Key bilgisini teyit et.") from None
+        raise ValueError(f"Okuma servisi HTTP {status} döndürdü. Hiçbir kayıt değiştirilmedi.") from None
+    except (URLError, TimeoutError, OSError):
+        raise ValueError("Bizim Hesap okuma servisine ulaşılamadı. Daha sonra tekrar deneyebilirsin.") from None
+    try:
+        payload = json.loads(raw)
+    except (ValueError, UnicodeError):
+        raise ValueError("Okuma servisi JSON liste yanıtı vermedi. Bağlantı doğrulanamadı.") from None
+    return bizimhesap_read_count(payload, kind)
+
+
+def bizimhesap_page():
+    st.subheader("Bizim Hesap")
+    st.info("Sadece okuma testi. Gerçek Bizim Hesap hesabına fatura, sipariş, ürün veya stok kaydı gönderilmez. Merkez stok da değişmez.")
+    try:
+        bizimhesap_read_token()
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    st.caption("Bağlantı bilgisi tanımlı. Anahtar ekranda gösterilmez.")
+    kind = st.radio("Test edilecek servis", ["products", "warehouses"],
+                    format_func=lambda k: {"products": "Ürün listesi", "warehouses": "Depo listesi"}[k],
+                    horizontal=True, key="bizimhesap_read_kind")
+    if st.button("Bağlantıyı test et", type="primary", key="bizimhesap_read_test"):
+        st.session_state.pop("bizimhesap_read_result", None)
+        with st.spinner("Bizim Hesap okuma servisi sorgulanıyor..."):
+            try:
+                count = bizimhesap_read(kind)
+                st.session_state["bizimhesap_read_result"] = {
+                    "kind": kind, "count": count,
+                    "time": datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M:%S"),
+                }
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("Okuma isteği doğrulanamadı. Hiçbir veri değiştirilmedi.")
+    result = st.session_state.get("bizimhesap_read_result")
+    if result and result["kind"] == kind:
+        st.success("Bizim Hesap okuma bağlantısı başarılı.")
+        st.metric("Dönen kayıt sayısı", result["count"])
+        st.caption("Son sorgu: " + result["time"] + " · Türkiye saati")
+    st.caption("Fatura gönderme kapalıdır. Fatura taslağı, mevcut cari ve ürün eşleştirmesi ve test ortamı doğrulandıktan sonra ayrıca kurulacaktır.")
+
+
 def main():
     try:
         sb = get_supabase()
@@ -2753,7 +2861,7 @@ def main():
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Kâr Hesaplama",
-                            "Stok Yönetimi", "Stok Hareketleri", "Saha Siparişleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol", "Hepsiburada Test"], horizontal=True, label_visibility="collapsed")
+                            "Stok Yönetimi", "Stok Hareketleri", "Saha Siparişleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol", "Hepsiburada Test", "Bizim Hesap"], horizontal=True, label_visibility="collapsed")
     actor=st.sidebar.selectbox("İşlem yapan kişi",["","zuhal","murat"],
                                format_func=lambda k:STOCK_ACTORS.get(k,"Kişi seç"),
                                key="koza_stock_actor")
@@ -2898,6 +3006,9 @@ def main():
 
     elif page == "Hepsiburada Test":
         hepsiburada_test_page()
+
+    elif page == "Bizim Hesap":
+        bizimhesap_page()
 
     elif page == "Excel Aktarımı":
         st.write("Program_Yukleme sayfası bulunan .xlsx dosyasını yükleyin.")
