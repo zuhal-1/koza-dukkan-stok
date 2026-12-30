@@ -3651,9 +3651,9 @@ def bizimhesap_page():
     st.caption("Fatura gönderme kapalıdır. Fatura taslağı, mevcut cari ve ürün eşleştirmesi ve test ortamı doğrulandıktan sonra ayrıca kurulacaktır.")
 
 
-# Ortak perakende fiyatı: maliyete %25 ekle, kart kesintisini satış
+# Ortak perakende fiyatı: belirtilen kâr artışını maliyete ekle, kart kesintisini satış
 # fiyatı üzerinden telafi et ve küsuratı bir üst tam TL'ye yuvarla.
-RETAIL_MARKUP = Decimal("0.25")
+RETAIL_MARKUP = Decimal("0.40")
 RETAIL_POS_RATE = Decimal("0.0361")
 
 
@@ -3695,7 +3695,7 @@ def retail_clear_search():
 
 def retail_page(rows):
     st.subheader("Perakende Satış")
-    st.caption("Tek ortak fiyat · KDV dahil alış + %25 kâr artışı · %3,61 POS komisyonu · Üst tam TL")
+    st.caption(f"Tek ortak fiyat · KDV dahil alış + %{RETAIL_MARKUP * 100:.0f} kâr artışı · %3,61 POS komisyonu · Üst tam TL")
     stock_camera_input("retail")
     st.button("Yeni ürün okut / aramayı temizle", key="retail_clear", on_click=retail_clear_search)
     query = st.text_input("Barkod okut, son 4 haneyi veya ürün adını yaz", key="retail_barcode",
@@ -3736,7 +3736,7 @@ def retail_page(rows):
     if stock <= 0:
         st.warning("Merkez stok tükenmiş görünüyor. Satış yapmadan önce fiziksel stoku kontrol et.")
     with st.expander("Fiyat hesaplama ayrıntıları"):
-        st.write("Alış + %25: " + purchase_money(quote["base"]))
+        st.write(f"Alış + %{RETAIL_MARKUP * 100:.0f}: " + purchase_money(quote["base"]))
         st.write("Yuvarlamadan önce komisyon dahil fiyat: " + purchase_money(quote["unrounded"]))
         st.write("POS komisyonu (%3,61): " + purchase_money(quote["pos_fee"]))
         st.write("Alış ve POS kesintisi sonrası fark: " + purchase_money(quote["remaining"]))
