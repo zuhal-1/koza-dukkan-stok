@@ -3184,9 +3184,300 @@ def hb_test_inventory_panel():
     st.caption("Bu oturumda yalnız bir güncelleme isteği gönderilir. Oturumu yenileyip yeniden göndermeden önce test panelini kontrol et.")
 
 
+# Katalog SIT: resmi dokümandaki örnek kategori ve görsel kullanılır.
+# Hiçbir merkez ürün veya gerçek fiyat/stok gönderilmez.
+HB_TEST_CATALOG_BASE = "https://mpop-sit.hepsiburada.com/product/api/"
+HB_TEST_CATALOG_CATEGORY = 18021982
+HB_TEST_CATALOG_IMAGE = "https://productimages.hepsiburada.net/s/27/552/10194862145586.jpg"
+
+
+def hb_test_catalog_id(value):
+    s = str(value or "").strip()
+    return s if re.fullmatch(r"[A-Za-z0-9_-]{6,128}", s) else None
+
+
+def hb_test_catalog_api(kind, category=None, attribute=None, tracking_id=None, product=None):
+    merchant, secret, agent = hb_test_config()
+    method, body, content_type = "GET", None, "application/json"
+    if kind in ("attributes", "values"):
+        if type(category) is not int or category <= 0:
+            raise ValueError("Test kategori ID geçersiz.")
+        path = "categories/" + str(category)
+        if kind == "attributes":
+            path += "/attributes?version=2"
+        else:
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,150}", str(attribute or "")):
+                raise ValueError("Test özellik ID geçersiz.")
+            path += "/attribute/" + str(attribute) + "/values?version=5&page=0&size=100"
+    elif kind == "categories":
+        path = "categories/get-all-categories?leaf=true&status=ACTIVE&available=true&version=1&page=0&size=2000"
+    elif kind == "status":
+        track = hb_test_catalog_id(tracking_id)
+        if not track:
+            raise ValueError("Geçerli Tracking ID yok.")
+        path = "products/status/" + track + "?version=1&page=0&size=10"
+    elif kind == "send":
+        if not isinstance(product, dict) or product.get("merchant") != merchant or product.get("categoryId") != HB_TEST_CATALOG_CATEGORY:
+            raise ValueError("Test satıcı/kategori doğrulaması başarısız.")
+        attrs = product.get("attributes")
+        if (not isinstance(attrs, dict) or not re.fullmatch(r"KOZA-SIT-[A-F0-9]{12}", str(attrs.get("merchantSku", "")))
+                or attrs.get("stock") != "0" or attrs.get("price") != "0"
+                or not re.fullmatch(r"20[0-9]{11}", str(attrs.get("Barcode", "")))):
+            raise ValueError("Sadece sıfır stoklu örnek katalog ürünü gönderilebilir.")
+        # Resmi API .json dosyasını form-data içindeki file alanında bekler.
+        boundary = "KozaTest" + uuid.uuid4().hex
+        raw_json = json.dumps([product], ensure_ascii=False, allow_nan=False).encode("utf-8")
+        if len(raw_json) > 128 * 1024:
+            raise ValueError("Test ürün dosyası çok büyük.")
+        body = (("--" + boundary + "\r\n"
+                 'Content-Disposition: form-data; name="file"; filename="koza-sit.json"\r\n'
+                 "Content-Type: application/json\r\n\r\n").encode("ascii")
+                + raw_json + ("\r\n--" + boundary + "--\r\n").encode("ascii"))
+        content_type = "multipart/form-data; boundary=" + boundary
+        method, path = "POST", "products/import?version=1"
+    else:
+        raise ValueError("Yetkisiz test katalog işlemi.")
+    token = base64.b64encode((merchant + ":" + secret).encode("utf-8")).decode("ascii")
+    req = Request(HB_TEST_CATALOG_BASE + path, method=method, data=body, headers={
+        "Authorization": "Basic " + token, "User-Agent": agent,
+        "Accept": "application/json", "Content-Type": content_type,
+    })
+    try:
+        with build_opener(NoRedirect()).open(req, timeout=25) as response:
+            http = int(response.status)
+            if not 200 <= http < 300:
+                raise ValueError(f"Test katalog servisi HTTP {http} döndürdü.")
+            raw = response.read(8 * 1024 * 1024 + 1)
+            if len(raw) > 8 * 1024 * 1024:
+                raise ValueError("Test katalog yanıtı çok büyük.")
+            payload = json.loads(raw)
+            if not isinstance(payload, dict):
+                raise ValueError("Test katalog yanıtı beklenen biçimde değil.")
+            code = hb_test_scalar(payload, "code")
+            if hb_test_field(payload, "success") is False or (code is not None and str(code) != "0"):
+                code_text = str(code) if re.fullmatch(r"[0-9]{1,10}", str(code)) else "belirtilmedi"
+                raise ValueError("Test katalog işlemi reddedildi. API kodu: " + code_text)
+            return http, payload
+    except HTTPError as exc:
+        code = int(exc.code)
+        raise ValueError(f"Test katalog servisi HTTP {code} döndürdü. Yazma isteğini yeniden göndermeden durumu kontrol et.") from None
+    except (URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("Test katalog isteğinin sonucu doğrulanamadı. Tekrar göndermeden kontrol et.") from None
+
+
+def hb_test_catalog_attribute_rows(payload):
+    data = hb_test_field(payload, "data")
+    if not isinstance(data, (dict, list)):
+        raise ValueError("Test kategori özellik verisi bulunamadı.")
+    records = {}
+    def visit(node, depth=0):
+        if depth > 8:
+            return
+        if isinstance(node, dict):
+            aid = hb_test_scalar(node, "id", "attributeId")
+            mandatory = hb_test_field(node, "mandatory", "required")
+            if (isinstance(aid, (str, int)) and not isinstance(aid, bool)
+                    and re.fullmatch(r"[A-Za-z0-9_.-]{1,150}", str(aid))
+                    and (isinstance(mandatory, bool) or str(mandatory).lower() in ("true", "false"))):
+                records[str(aid)] = {"id": str(aid),
+                                    "name": str(hb_test_scalar(node, "name") or aid),
+                                    "mandatory": mandatory is True or str(mandatory).lower() == "true",
+                                    "type": str(hb_test_scalar(node, "type") or "").casefold()}
+            for v in node.values():
+                if isinstance(v, (dict, list)):
+                    visit(v, depth+1)
+        elif isinstance(node, list):
+            for v in node:
+                visit(v, depth+1)
+    visit(data)
+    if not records:
+        raise ValueError("Kategori özellikleri tanınamadı. Ürün gönderilmedi.")
+    return list(records.values())
+
+
+def hb_test_catalog_enum_values(category, attribute):
+    _, payload = hb_test_catalog_api("values", category=category, attribute=attribute)
+    data = hb_test_field(payload, "data")
+    if isinstance(data, dict):
+        data = hb_test_field(data, "values", "content", "items", "data")
+    if not isinstance(data, list):
+        return []
+    return [str(v) for row in data if isinstance(row, dict)
+            for v in [hb_test_scalar(row, "value")] if isinstance(v, (str, int)) and str(v).strip()]
+
+
+def hb_test_catalog_prepare():
+    merchant, _, _ = hb_test_config()
+    category = HB_TEST_CATALOG_CATEGORY
+    # Güncel kategori özelliği kontrolü: yalnız leaf ve available kategorileri kabul eden API.
+    _, schema = hb_test_catalog_api("attributes", category=category)
+    records = hb_test_catalog_attribute_rows(schema)
+    suffix = uuid.uuid4().hex[:12].upper()
+    sku = "KOZA-SIT-" + suffix
+    # SIT ortamına özgü, 20 ile başlayan iç kullanım test barkodu (EAN-13 kontrol hanesi).
+    prefix = "20" + str(int(suffix, 16) % 10**10).zfill(10)
+    check = (10 - sum(int(d) * (1 if i % 2 == 0 else 3) for i, d in enumerate(prefix)) % 10) % 10
+    attrs = {
+        "merchantSku": sku, "VaryantGroupID": sku, "Barcode": prefix + str(check),
+        "UrunAdi": "TEST Katalog Örnek Ürün",
+        "UrunAciklamasi": "Yalnızca SIT teknik entegrasyon testi için oluşturulmuş örnek ürün. Gerçek satışa yönelik değildir.",
+        "Marka": "Nike", "GarantiSuresi": 24, "kg": "1", "tax_vat_rate": "20",
+        "price": "0", "stock": "0", "Image1": HB_TEST_CATALOG_IMAGE,
+        "renk_variant_property": "Siyah", "ebatlar_variant_property": "Büyük Ebat",
+    }
+    lookup = {k.casefold(): k for k in attrs}
+    required = [r for r in records if r["mandatory"]]
+    if len(required) > 40:
+        raise ValueError("Test kategori çok sayıda zorunlu alan içeriyor. Gönderilmedi.")
+    for r in required:
+        aid = r["id"]
+        known = lookup.get(aid.casefold())
+        if known:
+            # Temel alanlar örnek şemadaki doğru anahtar adlarıyla tutulur.
+            if r["type"] == "enum" and known in ("Marka", "renk_variant_property", "ebatlar_variant_property", "tax_vat_rate"):
+                values = hb_test_catalog_enum_values(category, aid)
+                if values and str(attrs[known]) not in values:
+                    attrs[known] = values[0]
+            continue
+        if r["type"] == "enum":
+            values = hb_test_catalog_enum_values(category, aid)
+            if not values:
+                raise ValueError("Zorunlu test özellik değeri okunamadı: " + aid)
+            attrs[aid] = values[0]
+        elif r["type"] in ("integer", "number", "decimal", "double", "long"):
+            attrs[aid] = "1"
+        else:
+            attrs[aid] = "TEST"
+    # Ek görseller zorunlu ise resmi örnek görsel; test stoğu/fiyatı hiçbir zaman artmaz.
+    for key in list(attrs):
+        if re.fullmatch(r"image[1-9][0-9]?", key, re.IGNORECASE) and key != "Image1":
+            attrs[key] = HB_TEST_CATALOG_IMAGE
+    return {"product": {"categoryId": category, "merchant": merchant, "attributes": attrs},
+            "required": [{"Özellik": r["name"], "ID": r["id"]} for r in required]}
+
+
+def hb_test_catalog_tracking(payload):
+    direct = hb_test_catalog_id(hb_test_scalar(payload, "trackingId"))
+    if direct:
+        return direct
+    data = hb_test_field(payload, "data")
+    if isinstance(data, str):
+        return hb_test_catalog_id(data)
+    if isinstance(data, dict):
+        return hb_test_catalog_id(hb_test_scalar(data, "trackingId"))
+    if isinstance(data, list) and len(data) == 1 and isinstance(data[0], dict):
+        return hb_test_catalog_id(hb_test_scalar(data[0], "trackingId"))
+    return None
+
+
+def hb_test_catalog_result(payload, sku):
+    data = hb_test_field(payload, "data")
+    if isinstance(data, dict):
+        data = hb_test_field(data, "items", "content", "products", "data")
+    if not isinstance(data, list):
+        raise ValueError("Katalog durum yanıtı beklenen ürün listesi biçiminde değil.")
+    hits = [row for row in data if isinstance(row, dict)
+            and str(hb_test_scalar(row, "merchantSku")) == sku]
+    if len(hits) != 1:
+        return None
+    row = hits[0]
+    merchant, _, _ = hb_test_config()
+    reported = hb_test_scalar(row, "merchant", "merchantId")
+    if reported and str(reported).lower() != merchant.lower():
+        raise ValueError("Test satıcısı eşleşmedi.")
+    status = str(hb_test_scalar(row, "importStatus") or "Belirsiz")
+    product_status = str(hb_test_scalar(row, "productStatus") or "Belirsiz")
+    validations = hb_test_field(row, "validationResults") or []
+    messages = hb_test_field(row, "importMessages") or []
+    has_error = bool(validations) or (bool(messages) and not isinstance(messages, list))
+    if isinstance(messages, list):
+        has_error = has_error or any(str(hb_test_scalar(m, "severity") or "").upper() == "ERROR" for m in messages)
+    fields = []
+    if isinstance(validations, list):
+        for item in validations[:20]:
+            name = hb_test_scalar(item, "attributeName")
+            if name and re.fullmatch(r"[A-Za-z0-9_. ÇĞİÖŞÜçğıöşü-]{1,100}", str(name)):
+                fields.append(str(name))
+    return {"import_status": status if re.fullmatch(r"[A-Za-z_ -]{1,50}", status) else "Belirsiz",
+            "product_status": product_status if len(product_status) <= 60 else "Belirsiz",
+            "success": status.upper() == "SUCCESS" and not has_error, "error": has_error, "fields": fields}
+
+
+def hb_test_catalog_panel():
+    st.subheader("Test katalog ürünü gönder")
+    st.info("Sadece SIT test kataloğuna örnek ürün gönderilir. Merkez depo, canlı mağaza ve gerçek ürünler değişmez. Stok ve fiyat sıfırdır.")
+    attempt = st.session_state.get("hb_catalog_attempt")
+    if not attempt:
+        if st.button("Örnek katalog ürününü hazırla", key="hb_catalog_prepare"):
+            st.session_state.pop("hb_catalog_preview", None)
+            with st.spinner("Test kategori özellikleri kontrol ediliyor..."):
+                try:
+                    st.session_state["hb_catalog_preview"] = hb_test_catalog_prepare()
+                except ValueError as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error("Test katalog örneği hazırlanamadı. Hiçbir ürün gönderilmedi.")
+        preview = st.session_state.get("hb_catalog_preview")
+        if not preview:
+            return
+        product = preview["product"]
+        attrs = product["attributes"]
+        st.success("Test kategori özellikleri okunarak örnek ürün hazırlandı.")
+        st.write("Ürün: " + attrs["UrunAdi"])
+        st.write("Test SKU: " + attrs["merchantSku"] + " · Test barkodu: " + attrs["Barcode"])
+        st.write("Kategori ID: " + str(product["categoryId"]) + " · Stok: 0 · Fiyat: 0 TL")
+        with st.expander("Zorunlu test özellikleri"):
+            st.dataframe(pd.DataFrame(preview["required"]), hide_index=True, use_container_width=True)
+        confirm = st.checkbox("Sadece bu örnek ürünü sıfır stok ve fiyatla SIT test kataloğuna göndermeyi onaylıyorum.", key="hb_catalog_confirm")
+        if st.button("Test katalog ürününü gönder", type="primary", disabled=not confirm, key="hb_catalog_send"):
+            st.session_state["hb_catalog_attempt"] = {"sku": attrs["merchantSku"]}
+            try:
+                http, payload = hb_test_catalog_api("send", product=product)
+                st.session_state["hb_catalog_http"] = http
+                st.session_state["hb_catalog_tracking"] = hb_test_catalog_tracking(payload)
+            except ValueError as exc:
+                st.session_state["hb_catalog_error"] = str(exc)
+            except Exception:
+                st.session_state["hb_catalog_error"] = "Test gönderimi sonucu belirsiz. Yeniden göndermeden kontrol et."
+            st.rerun()
+        return
+    st.write("Test SKU: " + attempt["sku"])
+    tracking = st.session_state.get("hb_catalog_tracking")
+    http = st.session_state.get("hb_catalog_http")
+    if http and tracking:
+        st.success(f"Test katalog gönderimi HTTP {http} ile kabul edildi. Tracking ID alındı.")
+        st.code(tracking)
+    elif http:
+        st.warning(f"Test servisinden HTTP {http} geldi ancak Tracking ID doğrulanamadı. Yeniden gönderme.")
+    if st.session_state.get("hb_catalog_error"):
+        st.warning(st.session_state["hb_catalog_error"])
+    if tracking and st.button("Test katalog sonucunu doğrula", type="primary", key="hb_catalog_verify"):
+        try:
+            _, payload = hb_test_catalog_api("status", tracking_id=tracking)
+            result = hb_test_catalog_result(payload, attempt["sku"])
+            if result is None:
+                st.info("Test ürününün işlem sonucu henüz görünmüyor. Biraz sonra yeniden doğrula; yeni istek gönderme.")
+            else:
+                st.write("Aktarım durumu: " + result["import_status"])
+                st.write("Ürün durumu: " + result["product_status"])
+                if result["success"]:
+                    st.success("Test katalog aktarımı başarıyla doğrulandı. Tracking ID destek kaydında kullanılabilir.")
+                elif result["error"] or result["import_status"].upper() == "FAILED":
+                    st.warning("API ürün aktarımında hata bildirdi. Test henüz tamamlanmadı.")
+                    if result["fields"]:
+                        st.write("Kontrol edilecek özellikler: " + ", ".join(result["fields"]))
+                else:
+                    st.info("İşlem henüz tamamlanmadı. Tracking ID ile daha sonra yeniden kontrol et.")
+        except ValueError as exc:
+            st.warning(str(exc))
+        except Exception:
+            st.error("Katalog test sonucu okunamadı.")
+    st.caption("Bu oturumda tek gönderim yapılır; yeni istek göndermeden önce mevcut Tracking ID'yi sakla.")
+
+
 def hepsiburada_test_page():
     st.subheader("Hepsiburada Test Entegrasyonu")
-    st.info("TEST (SIT) · Listeleme, test siparişi, paketleme ve onaylı test stok/fiyat güncellemesi. Canlı mağaza, fiyatlar, siparişler ve merkez stoklar değişmez.")
+    st.info("TEST (SIT) · Listeleme, test siparişi, paketleme, stok/fiyat ve onaylı katalog gönderimi. Canlı mağaza, fiyatlar, siparişler ve merkez stoklar değişmez.")
     try:
         hb_test_config()
         st.caption("Test bağlantı bilgileri tanımlı. API anahtarları gösterilmez.")
@@ -3194,7 +3485,7 @@ def hepsiburada_test_page():
         st.warning(str(exc))
         return
 
-    mode = st.radio("Test işlemi", ["Test envanterini listele", "Test siparişlerini listele", "Test siparişi oluştur", "Test siparişini paketle", "Test stok ve fiyat güncelle"],
+    mode = st.radio("Test işlemi", ["Test envanterini listele", "Test siparişlerini listele", "Test siparişi oluştur", "Test siparişini paketle", "Test stok ve fiyat güncelle", "Test katalog ürünü gönder"],
                     horizontal=True, key="hb_test_mode")
     if mode == "Test siparişi oluştur":
         hb_test_create_panel()
@@ -3204,6 +3495,9 @@ def hepsiburada_test_page():
         return
     if mode == "Test stok ve fiyat güncelle":
         hb_test_inventory_panel()
+        return
+    if mode == "Test katalog ürünü gönder":
+        hb_test_catalog_panel()
         return
     kind = "listings" if mode == "Test envanterini listele" else "orders"
     a, b = st.columns(2)
@@ -3246,7 +3540,7 @@ def hepsiburada_test_page():
         else:
             st.info("Bu sayfada test kaydı bulunamadı.")
     st.divider()
-    st.caption("Katalog ürün gönderimi sonraki aşamada açılacaktır.")
+    st.caption("Tüm işlemler yalnız SIT test ortamında çalışır. Canlı entegrasyon henüz kapalıdır.")
 
 
 # Bizim Hesap: yalnızca resmi dokümandaki okuma servisleri.
