@@ -2983,9 +2983,210 @@ def hb_test_package_panel():
         st.rerun()
 
 
+# Yalnız Hepsiburada SIT envanteri: tek örnek ürün, iki alan, açık onay.
+# https://developers.hepsiburada.com/tr/companies/hepsiburada?category=listeleme&product=listeleme&version=v1&op=uploadInventory&view=endpoint
+HB_TEST_INVENTORY_MERCHANT_SKU = "8660802687527"
+
+
+def hb_test_inventory_number(value):
+    if isinstance(value, bool) or value is None:
+        raise ValueError("Test envanterinde stok veya fiyat bilgisi eksik.")
+    try:
+        n = Decimal(str(value).replace(",", "."))
+    except (InvalidOperation, ValueError):
+        raise ValueError("Test envanterinde sayısal veri tanınamadı.") from None
+    if not n.is_finite() or n < 0 or n > Decimal("100000000"):
+        raise ValueError("Test envanterinde beklenmeyen stok veya fiyat değeri var.")
+    return n
+
+
+def hb_test_inventory_current():
+    items, _ = hb_test_extract(hb_test_get("listings", 0, 50), "listings")
+    candidates = [r for r in hb_test_listing_rows(items)
+                  if r["HB SKU"] == HB_TEST_SAMPLE_SKU]
+    if len(candidates) != 1 or str(candidates[0]["Satıcı SKU"]) != HB_TEST_INVENTORY_MERCHANT_SKU:
+        raise ValueError("Beklenen tek örnek ürün ve satıcı SKU eşleşmedi. Hiçbir güncelleme gönderilmedi.")
+    row = candidates[0]
+    stock = hb_test_inventory_number(row["Test stoku"])
+    price = hb_test_inventory_number(row["Test fiyatı (TL)"])
+    if stock != stock.to_integral_value() or price != price.quantize(Decimal("0.01")):
+        raise ValueError("Test stoğu veya fiyatı geçerli hassasiyette değil.")
+    return {"stock": int(stock), "price": str(price.quantize(Decimal("0.01"))),
+            "name": str(row.get("Ürün adı") or HB_TEST_SAMPLE_SKU)}
+
+
+def hb_test_inventory_target(current):
+    old_stock, old_price = current["stock"], Decimal(current["price"])
+    # Küçük bir değişiklik: stok bir adet artar, fiyat yaklaşık %1.
+    target_price = (old_price * Decimal("1.01")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    if old_price == 0:
+        target_price = Decimal("100.00")
+    elif target_price == old_price:
+        target_price += Decimal("0.01")
+    return {"stock": old_stock + 1, "price": str(target_price)}
+
+
+def hb_test_inventory_api(kind, target=None, upload_id=None):
+    merchant_id, secret_key, user_agent = hb_test_config()
+    url = HB_TEST_ENDPOINTS["listings"] + merchant_id + "/inventory-uploads"
+    method, body = "GET", None
+    if kind == "send":
+        if not isinstance(target, dict) or type(target.get("stock")) is not int:
+            raise ValueError("Geçersiz test stok hedefi.")
+        stock = target["stock"]
+        price = hb_test_inventory_number(target.get("price"))
+        if not 1 <= stock <= 100000001 or not 0 < price <= Decimal("100000000") or price != price.quantize(Decimal("0.01")):
+            raise ValueError("Geçersiz test stok veya fiyat hedefi.")
+        method = "POST"
+        # Listing alan adları: SKU'lar ve yalnız stok/fiyat; başka ayar gönderilmez.
+        body = json.dumps([{"HepsiburadaSku": HB_TEST_SAMPLE_SKU,
+                            "MerchantSku": HB_TEST_INVENTORY_MERCHANT_SKU,
+                            "AvailableStock": stock, "Price": float(price)}]).encode("utf-8")
+    elif kind == "status":
+        try:
+            upload_id = str(uuid.UUID(str(upload_id)))
+        except (ValueError, TypeError, AttributeError):
+            raise ValueError("Geçerli Inventory Upload ID bulunamadı.") from None
+        url += "/id/" + upload_id
+    else:
+        raise ValueError("Yetkisiz test işlemi.")
+    token = base64.b64encode((merchant_id + ":" + secret_key).encode("utf-8")).decode("ascii")
+    req = Request(url, method=method, data=body, headers={
+        "Authorization": "Basic " + token, "User-Agent": user_agent,
+        "Accept": "application/json", "Content-Type": "application/json",
+    })
+    try:
+        with build_opener(NoRedirect()).open(req, timeout=25) as response:
+            status = int(response.status)
+            if not 200 <= status < 300:
+                raise ValueError(f"Test servisi HTTP {status} döndürdü.")
+            raw = response.read(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024:
+                raise ValueError("Test yanıtı izin verilen boyutu aştı.")
+            return status, json.loads(raw) if raw else None
+    except HTTPError as exc:
+        raise ValueError(f"Test envanter servisi HTTP {int(exc.code)} döndürdü. Sonucu kontrol etmeden tekrar gönderme.") from None
+    except (URLError, TimeoutError, OSError, json.JSONDecodeError, UnicodeDecodeError):
+        raise ValueError("Test isteğinin sonucu doğrulanamadı. Tekrar göndermeden mevcut envanteri kontrol et.") from None
+
+
+def hb_test_inventory_upload_id(payload):
+    candidate = payload if isinstance(payload, str) else hb_test_scalar(payload, "id", "inventoryUploadId")
+    try:
+        return str(uuid.UUID(str(candidate)))
+    except (ValueError, TypeError, AttributeError):
+        return None
+
+
+def hb_test_inventory_result(payload, upload_id):
+    if not isinstance(payload, dict) or hb_test_inventory_upload_id(payload) != upload_id:
+        raise ValueError("Güncelleme takip kimliği API sonucuyla eşleşmedi.")
+    status = str(hb_test_scalar(payload, "status") or "").strip()
+    all_fields = {str(k).casefold(): v for k, v in payload.items()}
+    errors = all_fields.get("errors")
+    validations = all_fields.get("pricevalidations")
+    # Ham hata yanıtını (ve olası özel bilgileri) ekrana yazma.
+    has_issue = bool(errors) or bool(validations)
+    total = hb_test_scalar(payload, "total")
+    done = status.casefold() == "done" and not has_issue and str(total) == "1"
+    safe_status = status if re.fullmatch(r"[A-Za-z ]{1,40}", status) else "Belirsiz"
+    return {"status": safe_status, "done": done, "issue": has_issue, "total": total if isinstance(total, int) and not isinstance(total, bool) else None}
+
+
+def hb_test_inventory_panel():
+    st.subheader("Test stok ve fiyat güncelle")
+    st.info("Sadece Hepsiburada SIT test hesabındaki tek örnek ürün değiştirilir. Merkez depo ve gerçek mağaza etkilenmez.")
+    attempt = st.session_state.get("hb_inventory_attempt")
+    if not attempt:
+        if st.button("Test ürününü kontrol et", key="hb_inventory_check"):
+            st.session_state.pop("hb_inventory_preview", None)
+            try:
+                current = hb_test_inventory_current()
+                st.session_state["hb_inventory_preview"] = {"current": current, "target": hb_test_inventory_target(current)}
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("Test ürünü okunamadı. Güncelleme yapılmadı.")
+        preview = st.session_state.get("hb_inventory_preview")
+        if not preview:
+            return
+        st.write("**" + preview["current"]["name"] + "**")
+        st.caption("HB SKU: " + HB_TEST_SAMPLE_SKU + " · Satıcı SKU: " + HB_TEST_INVENTORY_MERCHANT_SKU)
+        st.dataframe(pd.DataFrame([
+            {"": "Mevcut", "Stok": preview["current"]["stock"], "Fiyat (TL)": preview["current"]["price"]},
+            {"": "Test hedefi", "Stok": preview["target"]["stock"], "Fiyat (TL)": preview["target"]["price"]},
+        ]), hide_index=True, use_container_width=True)
+        confirm = st.checkbox("Yalnızca bu test ürününün gösterilen stok ve fiyatını güncellemeyi onaylıyorum.", key="hb_inventory_confirm")
+        if st.button("Test stok ve fiyatını gönder", type="primary", disabled=not confirm, key="hb_inventory_send"):
+            try:
+                if hb_test_inventory_current() != preview["current"]:
+                    st.session_state.pop("hb_inventory_preview", None)
+                    raise ValueError("Test ürünü değişmiş. Önce yeniden kontrol et.")
+            except ValueError as exc:
+                st.error(str(exc))
+                return
+            except Exception:
+                st.error("Test ürünü yeniden doğrulanamadı. Güncelleme gönderilmedi.")
+                return
+            st.session_state["hb_inventory_attempt"] = preview
+            try:
+                status, payload = hb_test_inventory_api("send", target=preview["target"])
+                st.session_state["hb_inventory_http"] = status
+                st.session_state["hb_inventory_upload_id"] = hb_test_inventory_upload_id(payload)
+            except ValueError as exc:
+                st.session_state["hb_inventory_error"] = str(exc)
+            except Exception:
+                st.session_state["hb_inventory_error"] = "Test isteğinin sonucu belirsiz. Yeniden göndermeden kontrol et."
+            st.rerun()
+        return
+    target = attempt["target"]
+    st.write(f"Test hedefi: {target['stock']} adet · {target['price']} TL")
+    status = st.session_state.get("hb_inventory_http")
+    upload_id = st.session_state.get("hb_inventory_upload_id")
+    if status:
+        st.success(f"Test envanter isteği HTTP {status} ile kabul edildi.")
+    if upload_id:
+        st.write("Inventory Upload ID")
+        st.code(upload_id)
+    elif status:
+        st.warning("Takip kimliği alınamadı; listeyi kontrol et. Güncellemeyi yeniden gönderme.")
+    if st.session_state.get("hb_inventory_error"):
+        st.warning(st.session_state["hb_inventory_error"])
+    if st.button("Test stok ve fiyatını doğrula", type="primary", key="hb_inventory_verify"):
+        status_result = None
+        if upload_id:
+            try:
+                _, payload = hb_test_inventory_api("status", upload_id=upload_id)
+                status_result = hb_test_inventory_result(payload, upload_id)
+                st.write("İşlem durumu: " + status_result["status"])
+                if status_result["issue"]:
+                    st.warning("API işlemde hata veya fiyat doğrulama uyarısı bildirdi. Yeniden gönderme.")
+            except ValueError as exc:
+                st.warning(str(exc))
+            except Exception:
+                st.warning("İşlem takip sonucu okunamadı.")
+        try:
+            current = hb_test_inventory_current()
+            st.dataframe(pd.DataFrame([{"HB SKU": HB_TEST_SAMPLE_SKU,
+                                        "Test stoku": current["stock"], "Test fiyatı (TL)": current["price"]}]),
+                         hide_index=True, use_container_width=True)
+            matched = current["stock"] == target["stock"] and current["price"] == target["price"]
+            if matched and status_result and status_result["done"]:
+                st.success("Test stok ve fiyat güncellemesi tamamlandı; her iki değer API listesinden doğrulandı.")
+            elif matched:
+                st.info("Stok ve fiyat hedefle eşleşiyor. İşlem takip sonucu henüz kesin doğrulanmadı.")
+            else:
+                st.warning("Test değerleri henüz hedefle eşleşmedi. Biraz sonra yeniden doğrula; yeni istek gönderme.")
+        except ValueError as exc:
+            st.error(str(exc))
+        except Exception:
+            st.error("Test envanteri listeden doğrulanamadı.")
+    st.caption("Bu oturumda yalnız bir güncelleme isteği gönderilir. Oturumu yenileyip yeniden göndermeden önce test panelini kontrol et.")
+
+
 def hepsiburada_test_page():
     st.subheader("Hepsiburada Test Entegrasyonu")
-    st.info("TEST (SIT) · Listeleme, onaylı test siparişi ve test paketleme. Canlı mağaza, fiyatlar, siparişler ve merkez stoklar değişmez.")
+    st.info("TEST (SIT) · Listeleme, test siparişi, paketleme ve onaylı test stok/fiyat güncellemesi. Canlı mağaza, fiyatlar, siparişler ve merkez stoklar değişmez.")
     try:
         hb_test_config()
         st.caption("Test bağlantı bilgileri tanımlı. API anahtarları gösterilmez.")
@@ -2993,13 +3194,16 @@ def hepsiburada_test_page():
         st.warning(str(exc))
         return
 
-    mode = st.radio("Test işlemi", ["Test envanterini listele", "Test siparişlerini listele", "Test siparişi oluştur", "Test siparişini paketle"],
+    mode = st.radio("Test işlemi", ["Test envanterini listele", "Test siparişlerini listele", "Test siparişi oluştur", "Test siparişini paketle", "Test stok ve fiyat güncelle"],
                     horizontal=True, key="hb_test_mode")
     if mode == "Test siparişi oluştur":
         hb_test_create_panel()
         return
     if mode == "Test siparişini paketle":
         hb_test_package_panel()
+        return
+    if mode == "Test stok ve fiyat güncelle":
+        hb_test_inventory_panel()
         return
     kind = "listings" if mode == "Test envanterini listele" else "orders"
     a, b = st.columns(2)
@@ -3042,7 +3246,7 @@ def hepsiburada_test_page():
         else:
             st.info("Bu sayfada test kaydı bulunamadı.")
     st.divider()
-    st.caption("Katalog gönderimi ve test stok/fiyat güncellemesi sonraki aşamada açılacaktır.")
+    st.caption("Katalog ürün gönderimi sonraki aşamada açılacaktır.")
 
 
 # Bizim Hesap: yalnızca resmi dokümandaki okuma servisleri.
