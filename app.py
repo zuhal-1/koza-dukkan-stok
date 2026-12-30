@@ -8,7 +8,7 @@ import json
 from urllib.parse import urlencode
 from urllib.request import Request, build_opener, HTTPRedirectHandler
 from urllib.error import HTTPError, URLError
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP, ROUND_CEILING
 
 import pandas as pd
 import streamlit as st
@@ -3651,6 +3651,99 @@ def bizimhesap_page():
     st.caption("Fatura gönderme kapalıdır. Fatura taslağı, mevcut cari ve ürün eşleştirmesi ve test ortamı doğrulandıktan sonra ayrıca kurulacaktır.")
 
 
+# Ortak perakende fiyatı: maliyete %25 ekle, kart kesintisini satış
+# fiyatı üzerinden telafi et ve küsuratı bir üst tam TL'ye yuvarla.
+RETAIL_MARKUP = Decimal("0.25")
+RETAIL_POS_RATE = Decimal("0.0361")
+
+
+def retail_quote(cost_value):
+    try:
+        cost = profit_decimal(cost_value, "Alış maliyeti", "999999999.999", places=3)
+    except ValueError:
+        raise ValueError("Geçerli alış maliyeti bulunamadı. Ürün maliyetini kontrol et.") from None
+    if cost <= 0:
+        raise ValueError("Alış maliyeti sıfır veya tanımsız. Fiyat vermeden önce alış maliyetini gir.")
+    base = cost * (Decimal("1") + RETAIL_MARKUP)
+    unrounded = base / (Decimal("1") - RETAIL_POS_RATE)
+    final = unrounded.to_integral_value(rounding=ROUND_CEILING)
+    pos_fee = (final * RETAIL_POS_RATE).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return {"cost": cost, "base": base, "unrounded": unrounded, "price": final,
+            "pos_fee": pos_fee, "remaining": final - pos_fee - cost}
+
+
+def retail_find_products(rows, query):
+    query = str(query or "").strip()
+    if not query:
+        return []
+    code = normalized_barcode(query)
+    exact = [r for r in rows if normalized_barcode(r.get("barcode")) == code
+             or str(r.get("sku") or "").casefold() == query.casefold()]
+    if exact:
+        return exact
+    if re.fullmatch(r"[0-9]{4}", code):
+        return [r for r in rows if normalized_barcode(r.get("barcode")).endswith(code)]
+    # Eksik veya yanlış okunan tam sayısal barkod başka ürünü seçmesin.
+    if re.fullmatch(r"[0-9]+", code):
+        return []
+    return find_products(rows, query)
+
+
+def retail_clear_search():
+    st.session_state["retail_barcode"] = ""
+
+
+def retail_page(rows):
+    st.subheader("Perakende Satış")
+    st.caption("Tek ortak fiyat · KDV dahil alış + %25 kâr artışı · %3,61 POS komisyonu · Üst tam TL")
+    stock_camera_input("retail")
+    st.button("Yeni ürün okut / aramayı temizle", key="retail_clear", on_click=retail_clear_search)
+    query = st.text_input("Barkod okut, son 4 haneyi veya ürün adını yaz", key="retail_barcode",
+                          placeholder="Barkod / ürün adı / SKU").strip()
+    if not query:
+        st.info("Barkod okuyucuyla veya telefon kamerasıyla okut. Ürünün ortak satış fiyatı burada görünecek.")
+        return
+    matches = retail_find_products(rows, query)
+    if not matches:
+        st.warning("Ürün bulunamadı. Barkodu kontrol et veya ürün adıyla ara.")
+        return
+    if len(matches) > 1:
+        by_sku = {r["sku"]: r for r in matches}
+        st.warning(f"{len(matches)} ürün eşleşti. Fiyatı görmek için doğru ürünü seç.")
+        sku = st.selectbox("Ürün seç", ["", *by_sku], key="retail_product_" + query,
+                           format_func=lambda k: "Ürün seç" if not k else
+                           f"{by_sku[k].get('name') or '—'} | {by_sku[k].get('barcode') or '—'} | {k}")
+        item = by_sku.get(sku)
+        if not item:
+            return
+    else:
+        item = matches[0]
+    st.markdown("#### " + str(item.get("name") or "Ürün"))
+    st.caption("Barkod: " + str(item.get("barcode") or "—") + " · SKU: " + str(item.get("sku") or "—"))
+    try:
+        quote = retail_quote(item.get("cost"))
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    st.metric("MÜŞTERİYE VERİLECEK FİYAT (KDV DAHİL)", f"{int(quote['price']):,}".replace(",", ".") + " TL")
+    a, b = st.columns(2)
+    a.metric("Güncel alış maliyeti", purchase_money(quote["cost"], 3))
+    try:
+        stock = int(item.get("stock") or 0)
+    except (ValueError, TypeError, OverflowError):
+        stock = 0
+    b.metric("Merkez stok", stock)
+    if stock <= 0:
+        st.warning("Merkez stok tükenmiş görünüyor. Satış yapmadan önce fiziksel stoku kontrol et.")
+    with st.expander("Fiyat hesaplama ayrıntıları"):
+        st.write("Alış + %25: " + purchase_money(quote["base"]))
+        st.write("Yuvarlamadan önce komisyon dahil fiyat: " + purchase_money(quote["unrounded"]))
+        st.write("POS komisyonu (%3,61): " + purchase_money(quote["pos_fee"]))
+        st.write("Alış ve POS kesintisi sonrası fark: " + purchase_money(quote["remaining"]))
+        st.caption("Kâr artışı alış tutarı üzerinden hesaplanır. Fiyat her zaman yukarı tam TL'ye yuvarlanır. Bu fark giderler ve vergiler öncesidir; kesin net kâr değildir.")
+    st.caption("Fiyat sorgulama stoku düşürmez, faturaya veya pazaryeri fiyatlarına yazmaz.")
+
+
 def main():
     try:
         sb = get_supabase()
@@ -3665,7 +3758,7 @@ def main():
     st.info("Trendyol sipariş bağlantıları yalnızca okuma modunda. Otomatik stok eşitleme kapalı; değişiklikler merkezi veritabanına kaydedilir.")
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
-    page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Kâr Hesaplama",
+    page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Perakende Satış", "Kâr Hesaplama",
                             "Stok Yönetimi", "Stok Hareketleri", "Saha Siparişleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol", "Hepsiburada Test", "Bizim Hesap"], horizontal=True, label_visibility="collapsed")
     actor=st.sidebar.selectbox("İşlem yapan kişi",["","zuhal","murat"],
                                format_func=lambda k:STOCK_ACTORS.get(k,"Kişi seç"),
@@ -3749,6 +3842,9 @@ def main():
                             st.info("Değişiklik yok.")
                     except ValueError as exc:
                         st.error(str(exc))
+
+    elif page == "Perakende Satış":
+        retail_page(rows)
 
     elif page == "Kâr Hesaplama":
         profit_page(rows)
