@@ -2118,9 +2118,10 @@ def stock_movements_page(sb,products):
 # Saha siparişleri: sipariş kaydı stok değiştirmez; yalnız fatura onayı işlemsel stok çıkışı yapar.
 FIELD_ORDERS = "koza_field_orders"
 FIELD_CUSTOMERS = "koza_field_customers"
+FIELD_BRANCHES = "koza_field_branches"
 FIELD_STATUS = {"pending": "Fatura bekliyor", "invoiced": "Faturalandı", "cancelled": "İptal"}
 FIELD_HEADER = ("id,customer,created_by,created_at,note,payment_note,status,lines,gross_total,"
-                "invoice_no,invoice_date,invoiced_at,invoiced_by,cancelled_at,cancelled_by")
+                "invoice_no,invoice_date,invoiced_at,invoiced_by,cancelled_at,cancelled_by,branch_id,branch_name,branch_address")
 FIELD_SAFE_ERRORS = {
     "Sipariş bilgileri geçersiz.", "Sipariş satırı gerekli.", "Sipariş 1-200 ürün içermelidir.",
     "Sipariş kimliği başka bir kayıtla kullanılmış.", "Geçersiz ürün, adet veya satış fiyatı.",
@@ -2131,6 +2132,8 @@ FIELD_SAFE_ERRORS = {
     "Ürün barkodu, KDV veya SKU değişmiş; stok değiştirilmedi.",
     "Stok yetersiz; siparişin hiçbir stoğu düşürülmedi.",
     "İşlem yapan kişi geçersiz.", "Faturalanmış sipariş buradan iptal edilemez.",
+    "Şube bilgileri geçersiz.", "Müşteri bulunamadı.", "Şube başka bir firmaya ait.",
+    "Bu şube aynı firmada zaten kayıtlı.", "Şube seçimi geçersiz.", "Bu müşteri için şube seçilmelidir.",
 }
 
 
@@ -2175,12 +2178,95 @@ def field_summary(lines, rows, saved=False):
     return preview
 
 
+def field_branch_rows(sb, customer):
+    if not customer:
+        return []
+    return sb.table(FIELD_BRANCHES).select("id,customer,name,address").eq(
+        "customer", customer).order("name").limit(1000).execute().data
+
+
+def field_find_products(rows, query):
+    query = query.strip()
+    if not query:
+        return []
+    code = normalized_barcode(query)
+    # Dört haneli aramada yalnız barkodun son dört rakamını eşleştir.
+    # Baştaki sıfırlar korunur; birden fazla eşleşme varsa seçim kullanıcıya bırakılır.
+    if re.fullmatch(r"[0-9]{4}", code):
+        return [r for r in rows if normalized_barcode(r.get("barcode")).endswith(code)]
+    exact = [r for r in rows if normalized_barcode(r.get("barcode")) == code
+             or str(r.get("sku") or "").casefold() == query.casefold()]
+    return exact or find_products(rows, query)
+
+
+def field_branch_label(order):
+    return order.get("branch_name") or "Şube belirtilmemiş"
+
+
+def field_branch_management(sb, actor):
+    if not actor:
+        st.warning("Şube eklemek veya düzenlemek için soldan işlem yapan kişiyi seç.")
+        return
+    try:
+        customers = sb.table(FIELD_CUSTOMERS).select("name").order("name").limit(1000).execute().data
+    except Exception:
+        st.error("Müşteri listesi okunamadı.")
+        return
+    names = [r["name"] for r in customers]
+    if not names:
+        st.info("Henüz müşteri bulunmuyor.")
+        return
+    customer = st.selectbox("Ana müşteri", names, key="field_branch_manage_customer")
+    try:
+        branches = field_branch_rows(sb, customer)
+    except Exception:
+        st.error("Şube listesi okunamadı. Şube Yönetimi SQL kurulumunu kontrol et.")
+        return
+    if branches:
+        st.dataframe(pd.DataFrame([{"Şube / teslimat noktası": b["name"], "Teslimat adresi": b.get("address") or "—"} for b in branches]),
+                     hide_index=True, use_container_width=True)
+    else:
+        st.info("Bu müşteri için şube kaydı yok.")
+    lookup = {b["id"]: b for b in branches}
+    chosen = st.selectbox("Şube işlemi", ["__new__", *lookup], key="field_branch_edit_" + customer,
+                          format_func=lambda k: "+ Yeni şube ekle" if k == "__new__" else lookup[k]["name"])
+    data = lookup.get(chosen, {})
+    if chosen == "__new__":
+        new_key = "field_branch_new_id_" + customer
+        if new_key not in st.session_state:
+            st.session_state[new_key] = str(uuid.uuid4())
+        branch_id = st.session_state[new_key]
+    else:
+        branch_id = chosen
+    with st.form("field_branch_form_" + branch_id):
+        name = st.text_input("Şube adı", value=data.get("name") or "", max_chars=120)
+        address = st.text_area("Teslimat adresi (isteğe bağlı)", value=data.get("address") or "", max_chars=1000)
+        if st.form_submit_button("Şubeyi kaydet", type="primary"):
+            if not name.strip():
+                st.error("Şube adı zorunludur.")
+            else:
+                try:
+                    result = audit_scalar(sb.rpc("koza_field_branch_save", {
+                        "p_id": branch_id, "p_customer": customer, "p_name": name.strip(), "p_address": address.strip(),
+                    }).execute().data)
+                    if not isinstance(result, dict) or result.get("id") != branch_id:
+                        raise RuntimeError("Kayıt doğrulanamadı.")
+                    if chosen == "__new__":
+                        st.session_state.pop(new_key, None)
+                    st.session_state["field_notice"] = "Şube kaydedildi. Önceki siparişler ve stoklar değişmedi."
+                    st.rerun()
+                except Exception as exc:
+                    st.error(field_error(exc) or "Şube kaydı doğrulanamadı. Listeyi kontrol et ve gerekirse yeniden dene.")
+    st.caption("Şube adı ve adresi güncellenirse yeni siparişlere yansır; kayıtlı siparişlerin eski bilgileri korunur.")
+
+
 def field_save_pending(sb):
     payload = st.session_state.get("field_pending")
     if not payload:
         return
     try:
-        result = audit_scalar(sb.rpc("koza_field_order_save", payload).execute().data)
+        rpc = "koza_field_order_save_v2" if "p_branch_id" in payload else "koza_field_order_save"
+        result = audit_scalar(sb.rpc(rpc, payload).execute().data)
         if not isinstance(result, dict) or result.get("id") != payload["p_id"]:
             raise RuntimeError("Sipariş sonucu doğrulanamadı.")
         st.session_state.pop("field_pending", None)
@@ -2221,22 +2307,43 @@ def field_new_order(sb, rows, actor):
     selected = st.selectbox("Müşteri / Firma", ["", *names, "__new__"], key="field_customer_" + did,
                             format_func=lambda v: "Müşteri seç" if not v else ("+ Yeni müşteri" if v == "__new__" else v))
     customer = st.text_input("Yeni müşteri unvanı", key="field_newcustomer_" + did, max_chars=250).strip() if selected == "__new__" else selected
+    try:
+        branches = field_branch_rows(sb, customer)
+    except Exception:
+        st.error("Şube listesi okunamadı. Şube Yönetimi SQL kurulumunu kontrol et.")
+        return
+    branch_lookup = {b["id"]: b for b in branches}
+    branch_id = None
+    if branches:
+        branch_id = st.selectbox("Şube / teslimat noktası (zorunlu)", ["", *branch_lookup],
+                                 key="field_branch_" + did + "_" + customer,
+                                 format_func=lambda k: "Şube seç" if not k else branch_lookup[k]["name"]) or None
+        address = branch_lookup.get(branch_id, {}).get("address")
+        if address:
+            st.caption("Teslimat adresi: " + address)
     note = st.text_area("Sipariş notu", key="field_note_" + did, max_chars=4000)
     payment_note = st.text_input("Ödeme bilgisi / notu (isteğe bağlı)", placeholder="Peşin, vadeli, banka, vb.",
                                  key="field_payment_" + did, max_chars=500)
     st.markdown("#### Ürün ekle")
     stock_camera_input("field")
-    search = st.text_input("Barkod, ürün adı veya SKU", key="field_barcode", placeholder="Barkodu okut veya ürün adını yaz").strip()
-    found = []
-    if search:
-        exact = [r for r in rows if normalized_barcode(r.get("barcode")) == normalized_barcode(search) or r["sku"].casefold() == search.casefold()]
-        found = exact or find_products(rows, search)
+    search = st.text_input("Barkod, son 4 rakamı, ürün adı veya SKU", key="field_barcode",
+                           placeholder="Örn. 5727").strip()
+    found = field_find_products(rows, search)
     if search and not found:
         st.warning("Ürün bulunamadı.")
     if not search:
-        st.caption("Kamerayla barkod okut veya ürün adını yazarak ara.")
+        st.caption("Barkodun son 4 rakamını yazabilir, tam barkodu okutabilir veya ürün adıyla arayabilirsin.")
     if found:
-        item = pick_product(found, "field_product_" + did + "_" + search)
+        if len(found) > 1:
+            st.caption(f"{len(found)} ürün eşleşti. Doğru ürünü seç.")
+            products_by_sku = {r["sku"]: r for r in found}
+            pick = st.selectbox("Ürün seç", ["", *products_by_sku],
+                                key="field_product_multi_" + did + "_" + search,
+                                format_func=lambda sku: "Ürün seç" if not sku else
+                                f"{products_by_sku[sku]['name']} | {products_by_sku[sku].get('barcode') or '—'} | {sku}")
+            item = products_by_sku.get(pick)
+        else:
+            item = pick_product(found, "field_product_" + did + "_" + search)
         if item:
             existing = next((l for l in lines if l["sku"] == item["sku"]), None)
             a, b = st.columns(2)
@@ -2277,12 +2384,15 @@ def field_new_order(sb, rows, actor):
         st.session_state["field_draft"] = [l for l in lines if l["sku"] != choice]
         st.rerun()
     with st.form("field_save_" + did):
-        confirm = st.checkbox("Müşteri, adet ve KDV dahil satış fiyatlarını kontrol ettim.")
+        st.write("Müşteri:", customer or "Seçilmedi")
+        if branches:
+            st.write("Şube:", branch_lookup.get(branch_id, {}).get("name", "Seçilmedi"))
+        confirm = st.checkbox("Müşteriyi, varsa şubeyi, adetleri ve KDV dahil satış fiyatlarını kontrol ettim.")
         if st.form_submit_button("Siparişi kaydet (stok düşmez)", type="primary"):
-            if not customer or not confirm:
-                st.error("Müşteriyi seç ve siparişi onayla.")
+            if not customer or not confirm or (branches and not branch_id):
+                st.error("Müşteriyi, varsa şubesini seç ve siparişi onayla.")
             else:
-                st.session_state["field_pending"] = {"p_id": did, "p_actor": actor, "p_customer": customer,
+                st.session_state["field_pending"] = {"p_id": did, "p_actor": actor, "p_customer": customer, "p_branch_id": branch_id,
                     "p_note": note, "p_payment_note": payment_note,
                     "p_lines": [{k: l[k] for k in ("sku", "barcode", "quantity", "unit_gross")} for l in lines]}
                 field_save_pending(sb)
@@ -2291,7 +2401,25 @@ def field_new_order(sb, rows, actor):
 def field_order_history(sb, rows, actor):
     filter_label = st.radio("Durum", ["Fatura bekliyor", "Faturalandı", "İptal", "Tümü"], horizontal=True, key="field_status_filter")
     try:
+        customers = sb.table(FIELD_CUSTOMERS).select("name").order("name").limit(1000).execute().data
+        customer_filter = st.selectbox("Müşteri", ["", *[r["name"] for r in customers]],
+                                       key="field_history_customer", format_func=lambda k: k or "Tüm müşteriler")
+        branch_filter = ""
+        if customer_filter:
+            branches = field_branch_rows(sb, customer_filter)
+            branch_lookup = {b["id"]: b for b in branches}
+            if branches:
+                branch_filter = st.selectbox("Şube", ["", *branch_lookup, "__none__"],
+                                             key="field_history_branch_" + customer_filter,
+                                             format_func=lambda k: "Tüm şubeler" if not k else
+                                             ("Şube belirtilmemiş" if k == "__none__" else branch_lookup[k]["name"]))
         q = sb.table(FIELD_ORDERS).select(FIELD_HEADER)
+        if customer_filter:
+            q = q.eq("customer", customer_filter)
+        if branch_filter == "__none__":
+            q = q.is_("branch_id", "null")
+        elif branch_filter:
+            q = q.eq("branch_id", branch_filter)
         for key, label in FIELD_STATUS.items():
             if filter_label == label:
                 q = q.eq("status", key)
@@ -2299,9 +2427,9 @@ def field_order_history(sb, rows, actor):
     except Exception:
         st.warning("Sipariş kayıtları okunamadı. Saha Siparişleri SQL kurulumunu kontrol edin.")
         return
-    search = st.text_input("Müşteri, sipariş veya fatura ara", key="field_history_search").strip().casefold()
-    orders = [o for o in orders if not search or any(search in str(o.get(k) or "").casefold() for k in ("customer", "id", "invoice_no"))]
-    st.caption("Seçilen duruma göre son 200 kayıt. Tüm kullanıcılar aynı siparişleri görür.")
+    search = st.text_input("Müşteri, şube, sipariş veya fatura ara", key="field_history_search").strip().casefold()
+    orders = [o for o in orders if not search or any(search in str(o.get(k) or "").casefold() for k in ("customer", "branch_name", "id", "invoice_no"))]
+    st.caption("Seçilen müşteri, şube ve duruma göre son 200 kayıt. Tüm kullanıcılar aynı siparişleri görür.")
     if not orders:
         st.info("Bu seçime ait sipariş bulunmuyor.")
         return
@@ -2309,15 +2437,19 @@ def field_order_history(sb, rows, actor):
     a.metric("Sipariş sayısı", len(orders))
     b.metric("Toplam tutar", purchase_money(sum((field_amount(o["gross_total"]) for o in orders), Decimal("0"))))
     st.dataframe(pd.DataFrame([{
-        "Sipariş": o["id"][:8].upper(), "Müşteri": o["customer"], "Alan kişi": STOCK_ACTORS.get(o["created_by"], "—"),
+        "Sipariş": o["id"][:8].upper(), "Müşteri": o["customer"], "Şube": field_branch_label(o),
+        "Alan kişi": STOCK_ACTORS.get(o["created_by"], "—"),
         "Durum": FIELD_STATUS.get(o["status"], "—"),
         "Toplam (TL)": float(o["gross_total"]), "Fatura no": o.get("invoice_no") or "",
     } for o in orders]), hide_index=True, use_container_width=True)
     lookup = {o["id"]: o for o in orders}
-    selected = st.selectbox("Siparişi aç", list(lookup), format_func=lambda i: f"{i[:8].upper()} | {lookup[i]['customer']} | {purchase_money(lookup[i]['gross_total'])}",
+    selected = st.selectbox("Siparişi aç", list(lookup), format_func=lambda i: f"{i[:8].upper()} | {lookup[i]['customer']} | {field_branch_label(lookup[i])} | {purchase_money(lookup[i]['gross_total'])}",
                             key="field_history_pick_" + filter_label)
     order = lookup[selected]
     st.markdown("#### " + order["customer"])
+    st.write("Şube / teslimat noktası:", field_branch_label(order))
+    if order.get("branch_address"):
+        st.write("Teslimat adresi:", order["branch_address"])
     stamp = pd.to_datetime(order.get("created_at"), utc=True, errors="coerce")
     if not pd.isna(stamp):
         st.caption("Sipariş tarihi: " + stamp.tz_convert("Europe/Istanbul").strftime("%d.%m.%Y %H:%M"))
@@ -2379,11 +2511,13 @@ def field_orders_page(sb, rows, actor):
         st.success(st.session_state.pop("field_notice"))
     if st.session_state.pop("field_open_history", False):
         st.session_state["field_mode"] = "Kayıtlı Siparişler"
-    mode = st.radio("Saha siparişleri", ["Yeni Sipariş", "Kayıtlı Siparişler"], horizontal=True, key="field_mode")
+    mode = st.radio("Saha siparişleri", ["Yeni Sipariş", "Kayıtlı Siparişler", "Şube Yönetimi"], horizontal=True, key="field_mode")
     if mode == "Yeni Sipariş":
         field_new_order(sb, rows, actor)
-    else:
+    elif mode == "Kayıtlı Siparişler":
         field_order_history(sb, rows, actor)
+    else:
+        field_branch_management(sb, actor)
 
 
 # Hepsiburada SIT bağlantısı: yalnızca GET ve sabit test adresleri.
