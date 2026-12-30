@@ -2520,7 +2520,7 @@ def field_orders_page(sb, rows, actor):
         field_branch_management(sb, actor)
 
 
-# Hepsiburada SIT bağlantısı: yalnızca GET ve sabit test adresleri.
+# Hepsiburada SIT bağlantısı: okuma ve onaylı tek test siparişi, sabit SIT adresleri.
 # Test sayfası merkez depo, canlı pazaryeri ve Supabase'e hiçbir veri yazmaz.
 HB_TEST_ENDPOINTS = {
     "listings": "https://listing-external-sit.hepsiburada.com/listings/merchantid/",
@@ -2682,9 +2682,116 @@ def hb_test_order_rows(items):
     return result
 
 
+# Resmi test-only endpoint: bu adresin canlı karşılığı kullanılmaz.
+HB_TEST_CREATE_URL = "https://oms-stub-external-sit.hepsiburada.com/orders/merchantId/"
+HB_TEST_SAMPLE_SKU = "HBV000010LBTD"
+
+
+def hb_test_create_payload(merchant_id, sku, order_number):
+    if not isinstance(order_number, str) or not re.fullmatch(r"[0-9]{9}", order_number):
+        raise ValueError("Test sipariş numarası geçersiz.")
+    if sku != HB_TEST_SAMPLE_SKU:
+        raise ValueError("Yalnızca seçilen Hepsiburada test ürünü kullanılabilir.")
+    # Bunlar gerçek müşteri bilgileri değil; resmi SIT örnek çağrı alanlarıdır.
+    return {
+        "OrderNumber": order_number,
+        "OrderDate": datetime.now(timezone(timedelta(hours=3))).strftime("%Y-%m-%dT%H:%M:%S"),
+        "Customer": {"CustomerId": str(uuid.uuid4()), "Name": "Test User"},
+        "DeliveryAddress": {
+            "AddressId": str(uuid.uuid4()),
+            "Name": "Hepsiburada Office",
+            "AddressDetail": "Test siparisi - gercek sevkiyat yok",
+            "Email": "customer@hepsiburada.com.tr",
+            "CountryCode": "TR", "PhoneNumber": "902822613231",
+            "Town": "Sisli", "District": "Kustepe", "City": "Istanbul",
+        },
+        "LineItems": [{
+            "Sku": sku, "MerchantId": merchant_id, "Quantity": 1,
+            "Price": {"Amount": 100, "Currency": "TRY"}, "Vat": 0,
+            "TotalPrice": {"Amount": 100, "Currency": "TRY"},
+            "CargoCompanyId": 1, "DeliveryOptionId": 1,
+        }],
+    }
+
+
+def hb_test_create_order(order_number):
+    merchant_id, secret_key, user_agent = hb_test_config()
+    # Test envanterinden doğrulamadan sipariş oluşturma.
+    items, _ = hb_test_extract(hb_test_get("listings", 0, 50), "listings")
+    if not any(r.get("HB SKU") == HB_TEST_SAMPLE_SKU for r in hb_test_listing_rows(items)):
+        raise ValueError("Seçilen test ürünü test envanterinde bulunamadı. Sipariş gönderilmedi.")
+    payload = hb_test_create_payload(merchant_id, HB_TEST_SAMPLE_SKU, order_number)
+    token = base64.b64encode((merchant_id + ":" + secret_key).encode("utf-8")).decode("ascii")
+    req = Request(HB_TEST_CREATE_URL + merchant_id, method="POST",
+                  data=json.dumps(payload, ensure_ascii=False).encode("utf-8"), headers={
+                      "Authorization": "Basic " + token,
+                      "User-Agent": user_agent,
+                      "Accept": "application/json",
+                      "Content-Type": "application/json",
+                  })
+    try:
+        # Tek çağrı; yönlendirme ve otomatik tekrar yok.
+        with build_opener(NoRedirect()).open(req, timeout=25) as response:
+            status = int(response.status)
+            if not 200 <= status < 300:
+                raise ValueError(f"Test servisi HTTP {status} döndürdü. Sipariş durumunu listeden kontrol et.")
+            return status
+    except HTTPError as exc:
+        raise ValueError(f"Test siparişi isteği HTTP {int(exc.code)} döndürdü. Tekrar göndermeden test siparişlerini kontrol et.") from None
+    except (URLError, TimeoutError, OSError):
+        raise ValueError("Test isteğinin sonucu belirsiz. Yeniden göndermeden sipariş numarasını test listesinde kontrol et.") from None
+
+
+def hb_test_create_panel():
+    st.subheader("Test siparişi oluştur")
+    st.warning("Yalnızca Hepsiburada SIT test hesabına 1 örnek sipariş gönderilir. Canlı mağaza, merkez depo ve fatura etkilenmez.")
+    if "hb_create_number" not in st.session_state:
+        st.session_state["hb_create_number"] = str(100000000 + uuid.uuid4().int % 900000000)
+    order_number = st.session_state["hb_create_number"]
+    st.write("Test sipariş no: " + order_number)
+    st.write("HB SKU: " + HB_TEST_SAMPLE_SKU + " · Adet: 1 · Test tutarı: 100,00 TL")
+    attempted = st.session_state.get("hb_create_attempted", False)
+    if attempted:
+        if st.session_state.get("hb_create_status"):
+            st.success(f"Test isteği HTTP {st.session_state['hb_create_status']} ile kabul edildi. Oluştuğunu test sipariş listesinde doğrula.")
+        else:
+            st.warning("Bu test siparişi için istek sonucu doğrulanmadı. Yeniden gönderme kapalı; test listesinde kontrol et.")
+        if st.session_state.get("hb_create_error"):
+            st.warning(st.session_state["hb_create_error"])
+        if st.button("Test siparişini listeden doğrula", key="hb_create_verify"):
+            with st.spinner("Test siparişleri sorgulanıyor..."):
+                try:
+                    items, _ = hb_test_extract(hb_test_get("orders", 0, 50), "orders")
+                    matches = [r for r in hb_test_order_rows(items)
+                               if str(r.get("Sipariş no")) == order_number]
+                    if matches:
+                        st.success("Test siparişi Hepsiburada API listesinden doğrulandı.")
+                        st.dataframe(pd.DataFrame(matches), hide_index=True, use_container_width=True)
+                    else:
+                        st.warning("İlk 50 test kaydında sipariş henüz bulunamadı. Daha sonra tekrar doğrula; yeni sipariş gönderme.")
+                except ValueError as exc:
+                    st.error(str(exc))
+                except Exception:
+                    st.error("Test sipariş listesi doğrulanamadı.")
+        st.caption("Bu oturumda ikinci POST gönderilmez.")
+        return
+    confirm = st.checkbox("Yalnızca SIT test hesabında 1 adet test siparişi oluşturmayı onaylıyorum.", key="hb_create_confirm")
+    if st.button("Test siparişini oluştur", type="primary", disabled=not confirm, key="hb_create_submit"):
+        st.session_state["hb_create_attempted"] = True
+        with st.spinner("Test envanteri doğrulanıyor ve örnek sipariş gönderiliyor..."):
+            try:
+                status = hb_test_create_order(order_number)
+                st.session_state["hb_create_status"] = status
+            except ValueError as exc:
+                st.session_state["hb_create_error"] = str(exc)
+            except Exception:
+                st.session_state["hb_create_error"] = "Test siparişi sonucu doğrulanamadı. Tekrar göndermeden test listesini kontrol et."
+        st.rerun()
+
+
 def hepsiburada_test_page():
     st.subheader("Hepsiburada Test Entegrasyonu")
-    st.info("TEST (SIT) · Sadece okuma. Gerçek mağazanın ürünleri, fiyatları, siparişleri ve merkez stokları değişmez.")
+    st.info("TEST (SIT) · Listeleme ve onaylı test siparişi. Canlı mağaza, fiyatlar, siparişler ve merkez stoklar değişmez.")
     try:
         hb_test_config()
         st.caption("Test bağlantı bilgileri tanımlı. API anahtarları gösterilmez.")
@@ -2692,8 +2799,11 @@ def hepsiburada_test_page():
         st.warning(str(exc))
         return
 
-    mode = st.radio("Test işlemi", ["Test envanterini listele", "Test siparişlerini listele"],
+    mode = st.radio("Test işlemi", ["Test envanterini listele", "Test siparişlerini listele", "Test siparişi oluştur"],
                     horizontal=True, key="hb_test_mode")
+    if mode == "Test siparişi oluştur":
+        hb_test_create_panel()
+        return
     kind = "listings" if mode == "Test envanterini listele" else "orders"
     a, b = st.columns(2)
     offset = a.number_input("Atlanacak kayıt sayısı", min_value=0, max_value=100000,
@@ -2735,7 +2845,7 @@ def hepsiburada_test_page():
         else:
             st.info("Bu sayfada test kaydı bulunamadı.")
     st.divider()
-    st.caption("Katalog gönderimi, test stok/fiyat güncellemesi ve test siparişi oluşturma sonraki aşamada açılacaktır. Bu sürümde yazma işlemi yoktur.")
+    st.caption("Katalog gönderimi ve test stok/fiyat güncellemesi sonraki aşamada açılacaktır.")
 
 
 # Bizim Hesap: yalnızca resmi dokümandaki okuma servisleri.
