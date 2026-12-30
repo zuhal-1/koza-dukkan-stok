@@ -2742,7 +2742,7 @@ def hepsiburada_test_page():
 # https://apidocs.bizimhesap.com/products
 # https://apidocs.bizimhesap.com/warehouses
 BIZIMHESAP_READ_URLS = {
-    "products": "https://bizimhesap.com/api/b2b/products",
+    "products": "https://uygulama.bizimhesap.com/api/b2b/products",
     "warehouses": "https://bizimhesap.com/api/b2b/warehouses",
 }
 # Bu değer resmi API dokümanında herkese açık olarak yayımlanmıştır.
