@@ -2660,9 +2660,17 @@ def hb_profit_result(cost,price,common,bands):
     commission=result["lines"][1][1]
     # HB hakedişinde kesilmiş stopaj, tahmini gelir vergisinin peşin ödemesidir.
     # Kârdan ikinci defa düşülmez; kalan vergi karşılığı ayrı gösterilir.
-    result.update({"stopaj":stopaj,"conservative":result["after_tax"],
-                   "hb_tax_remaining":max(Decimal(0),result["tax"]-stopaj),
-                   "hb_tax_credit":max(Decimal(0),stopaj-result["tax"]),
+    # Kullanıcının fiyatlandırma varsayımı: brüt masraf sonrası kazancı
+    # sabit %20 KDV ile sadeleştir; gerçek ürün/gider KDV hesabını karıştırma.
+    cent=Decimal("0.01")
+    pricing_gross=result["gross"]-result["costs"]
+    pricing_base=(pricing_gross/Decimal("1.20")).quantize(cent,rounding=ROUND_HALF_UP)
+    pricing_tax=(max(Decimal(0),pricing_base)*Decimal("0.25")).quantize(cent,rounding=ROUND_HALF_UP)
+    pricing_net=pricing_base-pricing_tax
+    result.update({"stopaj":stopaj,"conservative":pricing_net,
+                   "pricing_gross":pricing_gross,"pricing_base":pricing_base,"pricing_tax":pricing_tax,
+                   "hb_tax_remaining":max(Decimal(0),pricing_tax-stopaj),
+                   "hb_tax_credit":max(Decimal(0),stopaj-pricing_tax),
                    "hb_discount":discount,"hb_customer_gross":buyer,"hb_customer_net":buyer_net,
                    "hb_hakediş":gross-commission-band[2]-band[3]-fee-stopaj})
     result["margin"]=result["conservative"]/result["net_sales"]*100 if result["net_sales"]>0 else Decimal(0)
@@ -2675,8 +2683,11 @@ def hb_profit_target(cost,common,bands,goal_unit=None,goal_margin=None):
     cent=Decimal("0.01")
     max_price=Decimal("9999999999.99")
     sales_factor=Decimal(100)/(100+product_vat)
-    variable_commission=rate/(100+commission_vat) if rate is not None else Decimal(0)
-    effective_slope=Decimal("0.75")*(sales_factor-variable_commission-sales_factor*HB_COLLECTION_RATE)
+    variable_commission=rate/100 if rate is not None else Decimal(0)
+    # Hedef, ana ekrandaki sabit %20 KDV ve %25 vergi varsayımına göre.
+    pricing_factor=Decimal("0.75")/Decimal("1.20")
+    gross_collection_factor=sales_factor*HB_COLLECTION_RATE*(1+HB_FEE_VAT/100)
+    effective_slope=pricing_factor*(1-variable_commission-gross_collection_factor)
     # Stopaj yalnız hakediş ve mahsup gösterimine etki eder, kâr hedefine değil.
     if goal_margin is not None:
         effective_slope-=sales_factor*goal_margin/100
@@ -2686,20 +2697,19 @@ def hb_profit_target(cost,common,bands,goal_unit=None,goal_margin=None):
     goal=goal_unit*qty if goal_unit is not None else Decimal(0)
     options=[]
     for band in bands:
-        fixed=purchase-profit_vat_part(purchase,product_vat)
+        fixed=purchase
         if amount is not None:
-            fixed+=amount-profit_vat_part(amount,commission_vat)
-        fixed+=sum((v-profit_vat_part(v,tax) for _,v,tax in
-                    [("Kargo",band[2],HB_FEE_VAT),("Hizmet",band[3],HB_FEE_VAT),*expenses]),Decimal(0))
+            fixed+=amount
+        fixed+=band[2]+band[3]+sum((v for _,v,_ in expenses),Decimal(0))
         floor=ty_minimum_band_price(discount+max(cent,band[0]),qty,product_vat,False)
         ceiling=min(max_price,ty_minimum_band_price(discount+band[1],qty,product_vat,False)-cent) if band[1] is not None else max_price
         if floor>ceiling:
             continue
         # Sabit, HB tarafından ödenen indirim komisyon/gross geliri düşürmez.
         # Müşterinin ödediği tutar üzerinden hesaplanan tahsilat bedelini azaltır.
-        discount_benefit=sales_factor*discount*Decimal("0.75")*HB_COLLECTION_RATE
+        discount_benefit=gross_collection_factor*discount*pricing_factor
         denom=qty*effective_slope
-        ideal=(fixed*Decimal("0.75")+goal-discount_benefit)/denom
+        ideal=(fixed*pricing_factor+goal-discount_benefit)/denom
         # Kuruş yuvarlama sapmaları için düşük tahminden başlayıp gerçek formülü denetle.
         # Uç düşük eğimde güvenli üst tahmini kullan (daha yüksek öneri olabilir).
         buffer=Decimal("0.20")/denom
@@ -2726,28 +2736,53 @@ def hb_profit_caption(band,fee):
 
 
 def hb_profit_details(result,product_vat,withholding):
-    with st.expander("Hesap ayrıntıları",expanded=False):
-        records=[
-            {"İşlem":"Müşterinin ödediği tutar (KDV dahil)","Tutar (TL)":float(result["hb_customer_gross"])},
-            {"İşlem":"Hepsiburada'nın karşıladığı indirim","Tutar (TL)":float(result["hb_discount"])},
-            {"İşlem":"Liste fiyatı / satıcı brüt geliri","Tutar (TL)":float(result["gross"])},
-        ]
-        records.extend({"İşlem":label,"Tutar (TL)":-float(value)} for label,value,vat in result["lines"])
-        records.extend([
-            {"İşlem":"KDV farkı","Tutar (TL)":-float(result["vat_difference"])},
-            {"İşlem":"KDV hariç vergi öncesi kâr","Tutar (TL)":float(result["pre_tax"])},
-            {"İşlem":"Gelir vergisi karşılığı (%25)","Tutar (TL)":-float(result["tax"])},
-            {"İşlem":"Vergi sonrası tahmini net kâr","Tutar (TL)":float(result["conservative"])},
-            {"İşlem":"HB'nin kestiği stopaj (%1)" if withholding else "HB stopajı (kapalı)","Tutar (TL)":float(result["stopaj"])},
-            {"İşlem":"Stopaj mahsup edildikten sonra kalan tahmini gelir vergisi","Tutar (TL)":float(result["hb_tax_remaining"])},
-            {"İşlem":"Tahmini HB hakedişi (stopaj düşülmüş)","Tutar (TL)":float(result["hb_hakediş"])},
+    def show_rows(rows):
+        table=["| İşlem | Tutar |","| :--- | ---: |"]
+        for label,value,total in rows:
+            label=f"**{label}**" if total else label
+            amount=purchase_money(value)
+            if total:
+                amount=f"**{amount}**"
+            table.append(f"| {label} | {amount} |")
+        st.markdown("\n".join(table))
+
+    with st.expander("Satış ve masraflar (KDV dahil)",expanded=False):
+        rows=[("Müşterinin ödediği tutar (KDV dahil)",result["hb_customer_gross"],False)]
+        if result["hb_discount"]>0:
+            rows.extend([
+                ("HB'nin karşıladığı indirim desteği",result["hb_discount"],False),
+                ("Satıcının toplam satış geliri",result["gross"],True),
+            ])
+        rows.extend((label,-value,False) for label,value,vat in result["lines"])
+        rows.extend([
+            ("Toplam masraf (KDV dahil)",-result["costs"],False),
+            ("Masraflar sonrası kazanç (KDV dahil)",result["gross"]-result["costs"],True),
         ])
-        st.dataframe(pd.DataFrame(records),hide_index=True,use_container_width=True,
-                     column_config={"Tutar (TL)":st.column_config.NumberColumn(format="%.2f TL")})
-        st.caption(f"Müşteri ödemesi KDV hariç: {purchase_money(result['hb_customer_net'])} · Satıcının KDV hariç geliri: {purchase_money(result['net_sales'])} · Tahmini indirilecek KDV: {purchase_money(result['input_vat'])}.")
+        show_rows(rows)
+
+    with st.expander("Fiyatlandırma hesabı ve ayrı KDV bilgisi",expanded=False):
+        show_rows([
+            ("Masraflar sonrası kazanç (KDV dahil)",result["pricing_gross"],False),
+            ("KDV hariç varsayımsal kazanç (÷ 1,20)",result["pricing_base"],False),
+            ("Tahmini gelir vergisi karşılığı (%25)",-result["pricing_tax"],False),
+            ("Fiyatlandırma için tahmini net kazanç",result["conservative"],True),
+        ])
+        st.caption("Tüm ürünlerde sabit %20 KDV ayırma varsayımı kullanılır. Bu yaklaşık fiyatlandırma hesabıdır; gerçek vergi matrahı değildir.")
+        if result["vat_difference"]<0:
+            st.write("Tahmini indirilecek KDV fazlası (kazanca dahil değil):",purchase_money(-result["vat_difference"]))
+        else:
+            st.write("Tahmini ödenecek KDV (ayrı bilgi):",purchase_money(result["vat_difference"]))
+        st.caption(f"Ürün kartındaki KDV: %{product_vat:g}. Satış ve belgeli giderlerin KDV oranlarından hesaplanan dönem dışı tahmindir; nakit iade veya kesin ödeme tutarı değildir.")
+
+    with st.expander("Hepsiburada hakediş bilgisi",expanded=False):
+        show_rows([
+            ("HB'nin kestiği stopaj (%1)" if withholding else "HB stopajı (kapalı)",result["stopaj"],False),
+            ("Stopaj sonrası kalan varsayımsal vergi karşılığı",result["hb_tax_remaining"],False),
+            ("Tahmini HB hakedişi (stopaj düşülmüş)",result["hb_hakediş"],True),
+        ])
         if result["hb_tax_credit"]>0:
             st.caption(f"Tahmini vergi karşılığını aşan stopaj: {purchase_money(result['hb_tax_credit'])}. Dönemsel mahsup/iade şartlarına tabidir; anında nakit gelir değildir.")
-        st.caption("HB hakedişinde stopaj düşülmüştür; kârdan tekrar düşülmez. Muhasebe kârı için HB indirim desteği de ürün KDV oranında varsayılmıştır; destek faturası/vergi uygulamasını mali müşavirinle doğrula.")
+        st.caption("Stopaj hakedişten düşülmüştür; fiyatlandırma hesabından ikinci kez düşülmez. Bu vergi karşılığı varsayımsaldır; HB indirim desteğinin KDV'si ürün oranında varsayılmıştır.")
 
 
 def hb_profit_page(item,cost,product_vat):
@@ -2852,18 +2887,25 @@ def hb_profit_page(item,cost,product_vat):
                     raise ValueError("Pozitif satış fiyatı gir.")
                 result,band,fee=hb_profit_result(cost,price,common,bands)
                 hb_profit_caption(band,fee)
-                st.caption(f"Müşteri ödemesi: {purchase_money(result['hb_customer_gross'])} · Tahmini HB hakedişi: {purchase_money(result['hb_hakediş'])}")
-                st.metric("Vergi sonrası tahmini net kâr / ürün",purchase_money(result["conservative"]/qty))
-                st.caption(f"KDV hariç satışa göre kâr oranı: %{result['margin']:.2f}")
+                remaining=result["pricing_gross"]
+                st.metric("Masraflar sonrası kazanç (KDV dahil)",purchase_money(remaining))
+                st.write("KDV hariç varsayımsal kazanç (÷ 1,20):",purchase_money(result["pricing_base"]))
+                st.write("Tahmini gelir vergisi karşılığı (%25):",purchase_money(result["pricing_tax"]))
+                st.metric("Fiyatlandırma için tahmini net kazanç",purchase_money(result["conservative"]))
+                if result["vat_difference"]<0:
+                    st.caption("Tahmini indirilecek KDV fazlası (kazanca eklenmez): "+purchase_money(-result["vat_difference"]))
+                else:
+                    st.caption("Tahmini ödenecek KDV (ayrı bilgi): "+purchase_money(result["vat_difference"]))
+                st.caption("Sabit %20 KDV ve %25 gelir vergisi varsayımı; gerçek muhasebe kârı değildir.")
                 if qty>1:
-                    st.write("Toplam sipariş kârı:",purchase_money(result["conservative"]))
-                if result["conservative"]<0:
-                    st.error("Bu satışta tahmini zarar var.")
+                    st.write("Ürün başına KDV dahil kazanç:",purchase_money(remaining/qty))
+                if remaining<0:
+                    st.error("Bu satışta KDV dahil masraflar satış gelirini aşıyor.")
                 hb_profit_details(result,product_vat,stopaj)
             except ValueError as exc:
                 st.error(str(exc))
     with right:
-        st.markdown("#### Hedef kâr için kaça satmalıyım?")
+        st.markdown("#### Vergi sonrası hedef kâr için kaça satmalıyım?")
         target_mode=st.radio("Hedef türü",["Net TL / ürün","Kâr oranı (%)"],horizontal=True,key=key+"_target_mode")
         target_text=st.text_input("Ürün başına hedef net kâr (TL)" if target_mode=="Net TL / ürün" else "Hedef kâr oranı (%)",value="15" if target_mode=="Net TL / ürün" else "20",key=key+"_target_"+target_mode)
         if common is not None and text(target_text):
@@ -2878,13 +2920,13 @@ def hb_profit_page(item,cost,product_vat):
                     hb_profit_caption(band,fee)
                     st.caption(f"Müşteri ödemesi: {purchase_money(result['hb_customer_gross'])} · Tahmini HB hakedişi: {purchase_money(result['hb_hakediş'])}")
                     st.metric("Önerilen birim liste fiyatı (KDV dahil)",purchase_money(suggested))
-                    st.caption(f"Ürün başına tahmini net kâr: {purchase_money(result['conservative']/qty)} · Kâr oranı: %{result['margin']:.2f}")
+                    st.caption(f"Ürün başına fiyatlandırma net kazancı: {purchase_money(result['conservative']/qty)} · KDV hariç satışa göre kâr oranı: %{result['margin']:.2f}")
                     if qty>1:
                         st.write("Toplam sipariş kârı:",purchase_money(result["conservative"]))
                     hb_profit_details(result,product_vat,stopaj)
             except ValueError as exc:
                 st.error(str(exc))
-    st.caption("KDV hariç pozitif kârdan %25 tahmini gelir vergisi ayrılır. HB'nin %1 stopajı hakedişte kesilir, tahmini gelir vergisine mahsup edilir ve net kârdan ikinci kez düşülmez. Gerçek dönem vergisi değişebilir. İade, özel kampanyalar ve girilmeyen giderler dahil değildir. Alış, satış veya stok kayıtları değişmez.")
+    st.caption("Fiyatlandırma tahmini: KDV dahil masraf sonrası kazanç ÷ 1,20; pozitif kalan üzerinden %25 vergi karşılığı. Ürün ve masrafların gerçek KDV oranlarından hesaplanan KDV bilgisi kazanca katılmaz. HB stopajı hakedişte kesilir, ikinci kez düşülmez. Bu yöntem gerçek vergi matrahı veya kesin muhasebe kârı değildir. Alış, satış veya stok kayıtları değişmez.")
 
 
 def profit_page(rows):
