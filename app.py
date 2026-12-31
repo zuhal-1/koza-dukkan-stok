@@ -4320,6 +4320,146 @@ def bizimhesap_read(kind):
     return bizimhesap_read_count(payload, kind)
 
 
+def bizimhesap_support_report(kind):
+    """Read-only reproduction of the existing GET, with a sendable redacted report."""
+    from ipaddress import ip_address
+    from urllib.parse import quote, quote_plus, urlsplit, urlunsplit
+    from html import unescape
+    if kind not in BIZIMHESAP_READ_URLS:
+        raise ValueError("Desteklenmeyen okuma işlemi.")
+    token = bizimhesap_read_token()
+    secrets = {token}
+    for name in ("BIZIMHESAP_FIRM_ID", "BIZIMHESAP_READ_TOKEN", "BIZIMHESAP_API_KEY"):
+        try:
+            value = st.secrets.get(name)
+            if isinstance(value, str) and value.strip():
+                secrets.add(value.strip())
+        except Exception:
+            pass
+    variants = set()
+    for value in secrets:
+        variants.update((value, quote(value, safe=""), quote_plus(value),
+                         base64.b64encode(value.encode("utf-8")).decode("ascii")))
+    variants = sorted((x for x in variants if x), key=len, reverse=True)
+
+    def redact(value):
+        s = str(value)
+        for private in variants:
+            s = s.replace(private, "[GİZLENDİ]")
+        s = re.sub(r'(?i)(\b(?:token|authorization|api[_ -]?key|firm[_ -]?id|password|secret)\b\s*["\']?\s*[:=]\s*)["\']?[^\s,;{}<>\]\["\']+', r'\1[GİZLENDİ]', s)
+        s = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/-]+=*", "Bearer [GİZLENDİ]", s)
+        s = re.sub(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[E-POSTA GİZLENDİ]", s)
+        return s[:4000]
+
+    def safe_headers(headers):
+        choices = ("Content-Type", "Date", "Server", "CF-Ray", "X-Request-ID",
+                   "X-Correlation-ID", "Retry-After", "Location")
+        clean = {}
+        for key in choices:
+            v = headers.get(key) if headers else None
+            if v is None:
+                continue
+            if key == "Location":
+                try:
+                    parts = urlsplit(v)
+                    # Do not export query, fragment, or embedded HTTP credentials.
+                    host = parts.hostname or ""
+                    v = urlunsplit((parts.scheme, host, parts.path, "", ""))
+                except ValueError:
+                    v = "[YÖNLENDİRME ADRESİ GİZLENDİ]"
+            clean[key] = redact(v)
+        return clean
+
+    allowed_error_fields = {"error", "errors", "errorcode", "message", "code", "status",
+                            "statuscode", "detail", "reason", "title", "type", "success",
+                            "issuccess", "description", "requestid", "traceid", "correlationid"}
+
+    def error_fields(value, depth=0):
+        if depth > 5:
+            return "[GİZLENDİ]"
+        if isinstance(value, dict):
+            return {redact(k): error_fields(v, depth+1) for k,v in value.items()
+                    if re.sub(r"[^a-z0-9]", "", str(k).lower()) in allowed_error_fields}
+        if isinstance(value, list):
+            return [error_fields(v, depth+1) for v in value[:10]]
+        if isinstance(value, str):
+            return redact(value)
+        if value is None or isinstance(value, (bool, int, float)):
+            return value
+        return "[GİZLENDİ]"
+
+    headers = {"Key": BIZIMHESAP_DOCUMENTED_KEY, "Token": token, "Accept": "application/json"}
+    req = Request(BIZIMHESAP_READ_URLS[kind], method="GET", headers=headers)
+    report = {
+        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
+        "environment": "Streamlit Community Cloud",
+        "service": kind,
+        "request": {
+            "method": "GET", "url": req.full_url,
+            "headers": {"Key": BIZIMHESAP_DOCUMENTED_KEY, "Token": "[GİZLENDİ]",
+                        "Accept": "application/json"},
+            "body": None, "follow_redirects": False,
+        },
+        "response": {},
+        "public_ip": None,
+        "public_ip_source": "https://api.ipify.org?format=json",
+        "ip_note": "Aynı uygulama sunucusundan ayrı HTTPS isteğiyle ölçülen çıkış IP'sidir. Bizim Hesap isteğinin IP'si farklı olabilir; sunucu IP'leri değişebilir. https://docs.streamlit.io/deploy/streamlit-community-cloud/status",
+    }
+    try:
+        with build_opener(NoRedirect()).open(req, timeout=25) as response:
+            report["response"] = {
+                "http_status": int(response.status),
+                "headers": safe_headers(response.headers),
+                "body": "[Kayıt ve kişisel veri paylaşmamak için başarılı yanıt gövdesi eklenmedi.]",
+            }
+    except HTTPError as exc:
+        response = {"http_status": int(exc.code), "headers": safe_headers(exc.headers)}
+        try:
+            raw = exc.read(16385)
+            response["body_truncated"] = len(raw)>16384
+            raw = raw[:16384]
+            body = raw.decode("utf-8", errors="replace")
+            try:
+                parsed = json.loads(body)
+                response["body"] = error_fields(parsed)
+                response["body_note"] = "Yalnızca hata alanları dahil edildi; gizli bilgiler maskelendi."
+            except (ValueError, UnicodeError):
+                body = re.sub(r"(?is)<(?:script|style)\b[^>]*>.*?</(?:script|style)\s*>", "", body)
+                body = unescape(re.sub(r"<[^>]*>", " ", body))
+                response["body_text_preview"] = redact(re.sub(r"\s+", " ", body).strip())[:1200]
+                response["body_note"] = "JSON olmayan hata gövdesinin maskelenmiş kısa metin önizlemesi."
+        except Exception:
+            response["body_note"] = "HTTP durum kodu alındı, hata gövdesi okunamadı."
+        finally:
+            exc.close()
+        report["response"] = response
+    except (URLError, TimeoutError, OSError) as exc:
+        report["response"] = {"http_status": None, "network_error": redact(type(exc).__name__),
+                              "message": "Servisten HTTP yanıtı alınamadı."}
+
+    # Ayrı, anahtarsız IP ölçümü. FirmID, Key, ürün veya müşteri bilgisi gönderilmez.
+    try:
+        ip_req = Request(report["public_ip_source"], headers={"Accept": "application/json"}, method="GET")
+        with build_opener(NoRedirect()).open(ip_req, timeout=8) as ip_response:
+            raw = ip_response.read(1025)
+        if len(raw) > 1024:
+            raise ValueError("IP response too large")
+        ip = ip_address(json.loads(raw)["ip"])
+        if not ip.is_global:
+            raise ValueError("Not a public address")
+        report["public_ip"] = str(ip)
+        report["public_ip_measured_at_utc"] = datetime.now(timezone.utc).isoformat()
+    except Exception:
+        report["public_ip_error"] = "Çıkış IP'si ölçülemedi; Streamlit'in resmi IP listesi destek ekibine iletilebilir."
+    # Final defense: ensure no configured secret appears anywhere in the export.
+    # The documented public service Key is intentionally retained, unless it equals a private value.
+    safe_report = json.dumps(report, ensure_ascii=False)
+    for value in variants:
+        if len(value) >= 6:
+            safe_report = safe_report.replace(value, "[GİZLENDİ]")
+    return json.loads(safe_report)
+
+
 def bizimhesap_page():
     st.subheader("Bizim Hesap")
     st.info("Sadece okuma testi. Gerçek Bizim Hesap hesabına fatura, sipariş, ürün veya stok kaydı gönderilmez. Merkez stok da değişmez.")
@@ -4350,6 +4490,30 @@ def bizimhesap_page():
         st.success("Bizim Hesap okuma bağlantısı başarılı.")
         st.metric("Dönen kayıt sayısı", result["count"])
         st.caption("Son sorgu: " + result["time"] + " · Türkiye saati")
+    st.divider()
+    st.markdown("### Bizim Hesap destek raporu")
+    st.caption("Seçilen okuma isteği tekrar gönderilir. İstek, HTTP yanıtı ve Streamlit sunucusunun çıkış IP bilgisi JSON dosyasına alınır. IP ölçümü ayrı, anahtarsız ipify HTTPS isteğidir. API anahtarları gizlenir; herhangi bir kayıt değiştirilmez.")
+    if st.button("Destek raporu oluştur", key="bizimhesap_support_generate"):
+        st.session_state.pop("bizimhesap_support_report", None)
+        with st.spinner("İstek, yanıt ve çıkış IP bilgisi alınıyor..."):
+            try:
+                st.session_state["bizimhesap_support_report"] = bizimhesap_support_report(kind)
+            except Exception:
+                st.error("Destek raporu oluşturulamadı. Hiçbir kayıt değiştirilmedi.")
+    report = st.session_state.get("bizimhesap_support_report")
+    if report and report.get("service") == kind:
+        status = report.get("response", {}).get("http_status")
+        st.success("Destek raporu hazır.")
+        a,b=st.columns(2)
+        a.metric("HTTP durum kodu", str(status) if status is not None else "Yanıt yok")
+        b.write("Ölçülen public IP:", report.get("public_ip") or "Ölçülemedi")
+        st.caption("Raporu kontrol edip Bizim Hesap desteğine e-posta eki olarak gönder. Başarılı yanıtların ürün kayıtları rapora eklenmez.")
+        st.download_button("Destek JSON dosyasını indir",
+                           data=json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"),
+                           file_name="bizimhesap_destek_"+kind+".json",mime="application/json",
+                           key="bizimhesap_support_download_"+kind)
+        with st.expander("Raporu görüntüle ve kontrol et"):
+            st.json(report)
     st.caption("Fatura gönderme kapalıdır. Fatura taslağı, mevcut cari ve ürün eşleştirmesi ve test ortamı doğrulandıktan sonra ayrıca kurulacaktır.")
 
 
