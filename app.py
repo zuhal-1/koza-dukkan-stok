@@ -4242,7 +4242,234 @@ def hepsiburada_test_page():
         else:
             st.info("Bu sayfada test kaydı bulunamadı.")
     st.divider()
-    st.caption("Tüm işlemler yalnız SIT test ortamında çalışır. Canlı entegrasyon henüz kapalıdır.")
+    st.caption("Bu test ekranındaki tüm işlemler yalnız SIT ortamında çalışır; gerçek mağaza değiştirilmez.")
+
+
+# Live Hepsiburada: only two explicitly allowlisted GET endpoints.
+# Separate credentials and state from SIT; no write endpoint or automatic stock operation.
+HB_LIVE_ENDPOINTS = {
+    "listings": "https://listing-external.hepsiburada.com/listings/merchantid/",
+    "orders": "https://oms-external.hepsiburada.com/orders/merchantid/",
+}
+
+
+def hb_live_config():
+    try:
+        merchant = str(st.secrets["HEPSIBURADA_LIVE_MERCHANT_ID"]).strip()
+        secret = str(st.secrets["HEPSIBURADA_LIVE_SECRET_KEY"]).strip()
+        agent = str(st.secrets["HEPSIBURADA_LIVE_USER_AGENT"]).strip()
+        test_id = str(st.secrets.get("HEPSIBURADA_TEST_MERCHANT_ID") or "").strip()
+        test_key = str(st.secrets.get("HEPSIBURADA_TEST_SECRET_KEY") or "").strip()
+    except Exception:
+        raise ValueError("Streamlit Secrets bölümünde üç HEPSIBURADA_LIVE bilgisi tanımlı olmalı.") from None
+    try:
+        merchant = str(uuid.UUID(merchant))
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("Canlı Mağaza ID geçerli bir UUID değil. Secrets bölümünü kontrol et.") from None
+    if not secret or len(secret)>1024 or any(c in secret for c in "\r\n") or secret.upper() in ("SERVİS ANAHTARI", "SERVIS ANAHTARI", "SECRET_KEY", "BURAYA_SECRET_KEY"):
+        raise ValueError("Canlı servis anahtarı eksik veya geçersiz.")
+    if agent != "kozadukkan_dev":
+        raise ValueError("Canlı User-Agent kozadukkan_dev olmalıdır.")
+    if (test_id and merchant.casefold()==test_id.casefold()) or (test_key and secret==test_key):
+        raise ValueError("Test ve canlı bağlantı bilgileri aynı olamaz. Canlı mağaza bilgilerini kontrol et.")
+    return merchant, secret, agent
+
+
+def hb_live_get(kind, offset=0, limit=20):
+    if kind not in HB_LIVE_ENDPOINTS:
+        raise ValueError("Bu canlı sorguya izin verilmiyor.")
+    if type(offset) is not int or not 0<=offset<=100000 or type(limit) is not int or not 1<=limit<=50:
+        raise ValueError("Geçersiz sayfalama.")
+    merchant, secret, agent = hb_live_config()
+    auth = base64.b64encode((merchant+":"+secret).encode("utf-8")).decode("ascii")
+    url=HB_LIVE_ENDPOINTS[kind]+merchant+"?"+urlencode({"offset":offset,"limit":limit})
+    req=Request(url, method="GET", headers={"Authorization":"Basic "+auth,
+                "User-Agent":agent,"Accept":"application/json","Content-Type":"application/json"})
+    try:
+        with build_opener(NoRedirect()).open(req,timeout=25) as response:
+            if response.status!=200:
+                raise ValueError("Canlı API beklenen HTTP 200 yanıtını vermedi.")
+            raw=response.read(8*1024*1024+1)
+        if len(raw)>8*1024*1024:
+            raise ValueError("Yanıt çok büyük; sayfa boyutunu küçült.")
+        return json.loads(raw)
+    except HTTPError as exc:
+        status=int(exc.code)
+        exc.close()
+        message={
+            400:"Sorgu kabul edilmedi. Sayfalama ayarlarını kontrol et.",
+            401:"Canlı Mağaza ID veya servis anahtarı kabul edilmedi. Yetki durumunu ve Secrets bilgilerini kontrol et.",
+            403:"Canlı API erişim yetkisi henüz doğrulanmadı. Entegratör Beklemede ise Aktif olduktan sonra yeniden dene.",
+            404:"Canlı mağaza veya servis bulunamadı.",
+            429:"İstek limiti aşıldı. Biraz bekle.",
+        }.get(status,"Canlı servis isteği tamamlanamadı.")
+        raise ValueError(f"HTTP {status}: {message}") from None
+    except (URLError,TimeoutError,OSError):
+        raise ValueError("Hepsiburada canlı servisine ulaşılamadı.") from None
+    except (json.JSONDecodeError,UnicodeDecodeError):
+        raise ValueError("Canlı API geçerli JSON yanıtı döndürmedi.") from None
+
+
+def hb_live_extract(payload, kind):
+    if isinstance(payload,dict):
+        lowered={str(k).casefold():v for k,v in payload.items()}
+        if (lowered.get("error") not in (None,"",False,[],{}) or
+            lowered.get("errors") not in (None,"",False,[],{}) or
+            lowered.get("success") is False or lowered.get("issuccess") is False):
+            raise ValueError("Canlı API hata bildirdi; kayıt listesi doğrulanamadı.")
+    try:
+        items,total=hb_test_extract(payload,kind)
+    except ValueError:
+        raise ValueError("Canlı API beklenen liste yapısını döndürmedi. Ham yanıt gösterilmedi.") from None
+    if not all(isinstance(item,dict) for item in items):
+        raise ValueError("Canlı API kaydı beklenen biçimde değil.")
+    return items,total
+
+
+def hb_live_barcodes(record):
+    # Only fields explicitly carrying barcode/GTIN are considered verified candidates.
+    values=[]
+    for key in ("barcode","gtin","ean","ean13","barcodes"):
+        v=hb_test_field(record,key)
+        if isinstance(v,list):
+            values.extend(v)
+        else:
+            values.append(v)
+    cleaned=[]
+    for v in values:
+        if isinstance(v,(str,int)) and not isinstance(v,bool):
+            v=str(v).strip()
+            if v and len(v)<=80 and v not in cleaned:
+                cleaned.append(v)
+    return cleaned
+
+
+def hb_live_match_index(rows):
+    codes={}
+    skus={}
+    for row in rows:
+        bc=text(row.get("barcode"))
+        sku=text(row.get("sku"))
+        if bc:
+            codes.setdefault(bc,[]).append(row)
+        if sku:
+            skus.setdefault(sku,[]).append(row)
+    return codes,skus
+
+
+def hb_live_match(barcodes, merchant_sku, index):
+    codes,skus=index
+    # If several explicit barcode values are present, require every one to resolve
+    # to the same unique product before displaying a verified preview.
+    if barcodes:
+        hits=[codes.get(b,[]) for b in barcodes]
+        if any(len(x)>1 for x in hits):
+            return "Birden fazla barkod eşleşmesi",None
+        if all(len(x)==1 for x in hits):
+            rows=[x[0] for x in hits]
+            if len({text(x.get("sku")) for x in rows})==1 and text(rows[0].get("sku")):
+                return "Barkod eşleşti",rows[0]
+            return "Barkodlar çelişiyor",None
+        return "Barkod bulunamadı / eksik",None
+    seller=text(merchant_sku)
+    if not seller:
+        return "Barkod ve satıcı SKU yok",None
+    hits=codes.get(seller,[])+skus.get(seller,[])
+    unique={text(x.get("sku")):x for x in hits if text(x.get("sku"))}
+    if len(unique)==1:
+        return "Satıcı SKU ile aday (doğrulanmalı)",next(iter(unique.values()))
+    if len(unique)>1:
+        return "Birden fazla SKU adayı",None
+    return "Eşleşme yok",None
+
+
+def hb_live_records(items,kind,rows):
+    index=hb_live_match_index(rows)
+    output=[]
+    for item in items:
+        if kind=="orders":
+            nested=hb_test_field(item,"items","orderItems","lines")
+            lines=nested if isinstance(nested,list) and nested else [item]
+        else:
+            lines=[item]
+        for line in lines:
+            if not isinstance(line,dict):
+                raise ValueError("Canlı API satırı beklenen biçimde değil.")
+            seller=hb_test_scalar(line,"merchantSku","sellerSku")
+            barcodes=hb_live_barcodes(line)
+            state,match=hb_live_match(barcodes,seller,index)
+            entry={
+                "HB SKU":hb_test_scalar(line,"hepsiburadaSku","hbSku","sku"),
+                "Satıcı SKU":seller,
+                "Barkod":", ".join(barcodes) if barcodes else None,
+                "Ürün adı":hb_test_scalar(line,"productName","name","title"),
+            }
+            if kind=="orders":
+                entry={"Sipariş no":hb_test_scalar(line,"orderNumber","orderNo") or hb_test_scalar(item,"orderNumber","orderNo"),
+                       **entry,"Adet":hb_test_scalar(line,"quantity","qty"),
+                       "Durum":hb_test_scalar(line,"status","orderStatus") or hb_test_scalar(item,"status","orderStatus"),
+                       "Sipariş tarihi":hb_test_scalar(line,"orderDate","createdDate") or hb_test_scalar(item,"orderDate","createdDate")}
+            else:
+                entry.update({"HB stoku":hb_test_scalar(line,"availableStock","stock","stockQuantity"),
+                              "HB fiyatı (TL)":hb_test_price(line),
+                              "Durum":hb_test_scalar(line,"isSalable","salable","status")})
+            entry.update({"Merkez eşleşme":state,
+                          "İç SKU":match.get("sku") if match else None,
+                          "Merkez stok (önizleme)":match.get("stock") if match else None})
+            output.append(entry)
+    # Only allowlisted product/order fields; no customer names, addresses, phones or raw responses.
+    return output
+
+
+def hepsiburada_live_page(rows):
+    st.subheader("Hepsiburada Canlı")
+    st.info("CANLI MAĞAZA — sadece okuma. Stok, fiyat, sipariş, paketleme, fatura ve merkez veritabanı değiştirilmez.")
+    try:
+        hb_live_config()
+    except ValueError as exc:
+        st.warning(str(exc))
+        return
+    st.caption("Canlı bağlantı bilgileri tanımlı. Entegratör yetkisi yalnız sorguyla doğrulanır; anahtarlar gösterilmez.")
+    mode=st.radio("İşlem",["Canlı envanteri listele","Paketlenecek siparişleri listele"],horizontal=True,key="hb_live_mode")
+    kind="listings" if mode=="Canlı envanteri listele" else "orders"
+    a,b=st.columns(2)
+    offset=a.number_input("Atlanacak kayıt sayısı",min_value=0,max_value=100000,value=0,step=20,key="hb_live_offset_"+kind)
+    limit=b.selectbox("Bir sayfadaki kayıt sayısı",[10,20,50],index=1,key="hb_live_limit_"+kind)
+    st.caption("Yalnızca seçilen sayfa okunur. "+("Ödemesi tamamlanmış, paketlenecek kalemler; geçmiş tüm siparişler değil." if kind=="orders" else "Barkod veya satıcı SKU üzerinden merkez depo karşılaştırması yapılır."))
+    signature=(kind,int(offset),int(limit))
+    result_key="hb_live_read_result_"+kind
+    if st.button("Canlı bağlantıyı test et ve listele",type="primary",key="hb_live_fetch_"+kind):
+        st.session_state.pop(result_key,None)
+        with st.spinner("Hepsiburada canlı hesabı okunuyor..."):
+            try:
+                payload=hb_live_get(kind,int(offset),int(limit))
+                items,total=hb_live_extract(payload,kind)
+                records=hb_live_records(items,kind,rows)
+                st.session_state[result_key]={"signature":signature,"count":len(items),"total":total,
+                    "records":records,"fetched_at":datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M:%S")}
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("Canlı okuma sonucu doğrulanamadı. Hiçbir veri değiştirilmedi.")
+    saved=st.session_state.get(result_key)
+    if not saved or saved.get("signature")!=signature:
+        return
+    st.success("Hepsiburada canlı API okuma bağlantısı başarılı.")
+    a,b=st.columns(2)
+    a.metric("Bu sayfada gelen kayıt",saved["count"])
+    b.metric("API toplam kayıt bilgisi",saved["total"] if saved["total"] is not None else "Belirtilmedi")
+    st.caption("Son sorgu: "+saved["fetched_at"]+" · Türkiye saati")
+    records=saved["records"]
+    if records:
+        matches=sum(r["Merkez eşleşme"]=="Barkod eşleşti" for r in records)
+        candidates=sum(r["Merkez eşleşme"]=="Satıcı SKU ile aday (doğrulanmalı)" for r in records)
+        st.caption(f"Barkod eşleşmesi: {matches} · SKU adayı: {candidates} · Diğer: {len(records)-matches-candidates}. Bunlar yalnızca önizleme; eşlemeler kaydedilmez.")
+        unmatched=st.checkbox("Sadece barkodu kesin eşleşmeyenleri göster",key="hb_live_unmatched_"+kind)
+        visible=[r for r in records if not unmatched or r["Merkez eşleşme"]!="Barkod eşleşti"]
+        st.dataframe(pd.DataFrame(visible),hide_index=True,use_container_width=True)
+    else:
+        st.info("Bu sayfada kayıt bulunamadı.")
+    st.caption("Otomatik stok düşme ve pazaryeri stok güncellemesi kapalıdır.")
 
 
 # Bizim Hesap: yalnızca resmi dokümandaki okuma servisleri.
@@ -4620,11 +4847,11 @@ def main():
 
     st.title("📦 Koza Dükkan")
     st.caption("Stok ve ürün yönetimi · 10 pazaryeri · 11 satış kanalı")
-    st.info("Trendyol sipariş bağlantıları yalnızca okuma modunda. Otomatik stok eşitleme kapalı; değişiklikler merkezi veritabanına kaydedilir.")
+    st.info("Trendyol ve Hepsiburada canlı bağlantıları yalnızca okuma modunda. Otomatik stok eşitleme kapalı; değişiklikler merkezi veritabanına kaydedilir.")
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Perakende Satış", "Kâr Hesaplama",
-                            "Stok Yönetimi", "Stok Hareketleri", "Saha Siparişleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol", "Hepsiburada Test", "Bizim Hesap"], horizontal=True, label_visibility="collapsed")
+                            "Stok Yönetimi", "Stok Hareketleri", "Saha Siparişleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol", "Hepsiburada Canlı", "Hepsiburada Test", "Bizim Hesap"], horizontal=True, label_visibility="collapsed")
     actor=st.sidebar.selectbox("İşlem yapan kişi",["","zuhal","murat"],
                                format_func=lambda k:STOCK_ACTORS.get(k,"Kişi seç"),
                                key="koza_stock_actor")
@@ -4769,6 +4996,9 @@ def main():
 
     elif page == "Trendyol":
         trendyol_page(rows)
+
+    elif page == "Hepsiburada Canlı":
+        hepsiburada_live_page(rows)
 
     elif page == "Hepsiburada Test":
         hepsiburada_test_page()
