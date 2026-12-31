@@ -4789,16 +4789,299 @@ def hb_live_bulk_panel(rows):
     st.caption("Bu rapor anlık bir senkronizasyon değildir: sayfalar sırayla okunur. Onay listesi uygulamada kayıtlıdır; sorgu hiçbir ürün, stok veya fiyatı değiştirmez.")
 
 
+# Canlı deneme: yalnız Zühal'in seçtiği tek ürün, 650 TL ve 1 adet.
+# Diğer ilanlar, merkez depo, fiyat kartı ve siparişler bu bölümde değiştirilmez.
+HB_PILOT_SKU = "SGCOSME39413"
+HB_PILOT_SELLER = "8700216878333"
+HB_PILOT_CENTER = "KD-1055"
+HB_PILOT_PRICE = Decimal("650.00")
+HB_PILOT_STOCK = 1
+
+
+@st.cache_resource
+def hb_pilot_state():
+    import threading
+    # Aynı uygulama sürecindeki sekmeler/oturumlar ikinci gönderimi engeller.
+    # Sunucu yeniden başlarsa tekrar göndermeden HB panelinden önceki işlemi kontrol et.
+    return {"lock":threading.Lock(),"inventory":None,"activate":None,"verified":None}
+
+
+def hb_pilot_bool(value):
+    if isinstance(value,bool):
+        return value
+    if isinstance(value,str):
+        v=value.strip().casefold()
+        if v in ("true","false"):
+            return v=="true"
+    return None
+
+
+def hb_pilot_api(action,upload_id=None):
+    merchant,secret,agent=hb_live_config()
+    if hashlib.sha256(merchant.casefold().encode()).hexdigest()!=HB_APPROVED_MERCHANT_HASH:
+        raise ValueError("Deneme yalnız onaylı canlı mağazada yapılabilir.")
+    url=HB_LIVE_ENDPOINTS["listings"]+merchant
+    method,body="GET",None
+    if action=="read":
+        url+="?"+urlencode({"offset":0,"limit":10,"hbSkuList":HB_PILOT_SKU})
+    elif action=="send":
+        url+="/inventory-uploads"
+        method="POST"
+        body=json.dumps([{"HepsiburadaSku":HB_PILOT_SKU,"MerchantSku":HB_PILOT_SELLER,
+                          "AvailableStock":HB_PILOT_STOCK,"Price":float(HB_PILOT_PRICE)}]).encode("utf-8")
+    elif action=="status":
+        try:
+            upload_id=str(uuid.UUID(str(upload_id)))
+        except (ValueError,TypeError,AttributeError):
+            raise ValueError("Geçerli takip kimliği bulunamadı.") from None
+        url+="/inventory-uploads/id/"+upload_id
+    elif action=="activate":
+        url+="/sku/"+HB_PILOT_SKU+"/activate"
+        method="POST"
+        body=b"{}"
+    else:
+        raise ValueError("Bu canlı deneme işlemine izin verilmiyor.")
+    auth=base64.b64encode((merchant+":"+secret).encode("utf-8")).decode("ascii")
+    req=Request(url,method=method,data=body,headers={"Authorization":"Basic "+auth,
+        "User-Agent":agent,"Accept":"application/json","Content-Type":"application/json"})
+    try:
+        with build_opener(NoRedirect()).open(req,timeout=25) as resp:
+            status=int(resp.status)
+            if not 200<=status<300 or (method=="GET" and status!=200):
+                raise ValueError(f"Canlı servis HTTP {status} döndürdü. Sonuç kontrol edilmeden yeniden gönderme.")
+            raw=resp.read(1024*1024+1)
+        if len(raw)>1024*1024:
+            raise ValueError("Canlı yanıt çok büyük; sonuç doğrulanamadı.")
+        try:
+            payload=json.loads(raw) if raw else None
+        except (json.JSONDecodeError,UnicodeDecodeError):
+            if method=="GET":
+                raise ValueError("Canlı okuma yanıtı doğrulanamadı.") from None
+            # POST işlenmiş olabilir, tekrar gönderme; liste sorgusuyla kontrol et.
+            payload=None
+        if isinstance(payload,dict):
+            check={str(k).casefold():v for k,v in payload.items()}
+            # Takip sonuçlarında errors/priceValidations ayrıca denetlenir.
+            if action not in ("status","read") and (check.get("success") is False or check.get("issuccess") is False or check.get("error") not in (None,"",False,[],{}) or check.get("errors") not in (None,"",False,[],{})):
+                raise ValueError("Canlı servis hata bildirdi. Yeniden göndermeden sonucu kontrol et.")
+        return status,payload
+    except HTTPError as exc:
+        code=int(exc.code)
+        exc.close()
+        raise ValueError(f"Canlı deneme servisi HTTP {code} döndürdü. Sonucu kontrol etmeden yeniden gönderme.") from None
+    except (URLError,TimeoutError,OSError):
+        raise ValueError("Canlı isteğin sonucu belirsiz. Hepsiburada panelini kontrol et; yeniden gönderme.") from None
+
+
+def hb_pilot_current(rows):
+    approved=hb_live_approved_map()
+    spec=approved.get(HB_PILOT_SKU)
+    if spec!=(HB_PILOT_SELLER,HB_PILOT_CENTER,HB_PILOT_SELLER,False,1):
+        raise ValueError("Seçilen ürünün onaylı barkod/SKU kaydı doğrulanamadı.")
+    _,payload=hb_pilot_api("read")
+    items,total=hb_live_extract(payload,"listings")
+    if len(items)!=1 or (total is not None and total!=1):
+        raise ValueError("Tek ilanlı sorgu doğrulanamadı; canlı değişiklik engellendi.")
+    item=items[0]
+    hb=hb_test_scalar(item,"hepsiburadaSku","hbSku","sku")
+    seller=hb_test_scalar(item,"merchantSku","sellerSku")
+    if text(hb)!=HB_PILOT_SKU or text(seller)!=HB_PILOT_SELLER:
+        raise ValueError("Sorgu beklenen tek HB SKU ve satıcı stok kodunu döndürmedi.")
+    result=hb_approved_match(hb,seller,hb_live_barcodes(item),hb_live_match_index(rows),approved)
+    if not result or result[0]!=HB_APPROVED_STATUS or result[1] is None or result[2]!=1:
+        raise ValueError("Merkez barkod veya SKU eşleşmesi doğrulanamadı.")
+    row=result[1]
+    stock=hb_bulk_numeric(hb_test_scalar(item,"availableStock","stock","stockQuantity"),True)
+    price=hb_bulk_numeric(hb_test_price(item))
+    center=hb_bulk_numeric(row.get("stock"),True)
+    salable=hb_pilot_bool(hb_test_scalar(item,"isSalable","salable"))
+    if stock is None or price is None or center is None or salable is None:
+        raise ValueError("Güncel HB stok, fiyat, satış durumu veya merkez stok bilgisi eksik.")
+    locked=any(hb_pilot_bool(hb_test_scalar(item,k)) is True for k in ("isLocked","isFrozen","isBlocked","isSuspended"))
+    lock_reason=hb_test_scalar(item,"lockReason","lockingReason","freezeReason")
+    if lock_reason not in (None,"",0,False,"None","NoLock","NotLocked"):
+        locked=True
+    promos=[]
+    for key in ("discountedPrice","discountedListingPrice","campaignPrice"):
+        raw=hb_test_scalar(item,key)
+        if raw is None:
+            continue
+        d=hb_bulk_numeric(raw)
+        if d is None or (d>0 and d!=price):
+            promos.append(key)
+    return {"stock":stock,"price":str(price),"salable":salable,"center":center,
+            "name":text(row.get("name")),"locked":locked,"promo":bool(promos)}
+
+
+def hb_pilot_ready(current):
+    return (current["stock"]==0 and current["salable"] is False and current["center"]>=1
+            and Decimal(current["price"])!=HB_PILOT_PRICE
+            and not current["locked"] and not current["promo"])
+
+
+def hb_pilot_target(current):
+    return current["stock"]==HB_PILOT_STOCK and Decimal(current["price"])==HB_PILOT_PRICE
+
+
+def hb_pilot_display(current):
+    a,b,c=st.columns(3)
+    a.metric("Hepsiburada stok",current["stock"])
+    b.metric("Hepsiburada fiyatı",f"{Decimal(current['price']):,.2f} TL")
+    c.metric("Güncel merkez stok",current["center"])
+    st.write("Hepsiburada satış durumu: **"+("Satışta" if current["salable"] else "Satışa kapalı") + "**")
+    if current["locked"]:
+        st.warning("İlanda kilit bilgisi var. Kilit otomatik kaldırılmaz.")
+    if current["promo"]:
+        st.warning("Fiyat kampanyası / indirim bilgisi bulundu. Gönderim engellendi.")
+
+
+def hb_pilot_verify(state):
+    # Önce yükleme takip sonucu, ardından gerçek liste durumu ayrı sorgulanır.
+    attempt=state["inventory"]
+    result=None
+    status_error=None
+    if attempt and attempt.get("upload_id"):
+        try:
+            _,payload=hb_pilot_api("status",attempt["upload_id"])
+            result=hb_test_inventory_result(payload,attempt["upload_id"])
+        except ValueError as exc:
+            status_error=str(exc)
+    current=hb_pilot_current(fetch_rows(get_supabase()))
+    return {"current":current,"result":result,"status_error":status_error}
+
+
+def hb_pilot_panel(rows):
+    st.subheader("Tek ürün canlı satış denemesi")
+    st.warning("GERÇEK HEPSİBURADA MAĞAZASI. Bu işlem satışa açılabilir ve gerçek müşteri sipariş verebilir. Otomatik stok düşme ve diğer pazaryerlerinde eşitleme kapalıdır.")
+    st.write("**Gillette Simply Venus 3 — 650,00 TL · 1 adet**")
+    st.caption("HB SKU: "+HB_PILOT_SKU+" · Barkod: "+HB_PILOT_SELLER)
+    state=hb_pilot_state()
+    if not state["inventory"]:
+        if st.button("Ürünün canlı durumunu kontrol et",key="hb_pilot_read",type="primary"):
+            st.session_state.pop("hb_pilot_preview",None)
+            try:
+                st.session_state["hb_pilot_preview"]=hb_pilot_current(fetch_rows(get_supabase()))
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("Ürün doğrulanamadı; hiçbir değişiklik gönderilmedi.")
+        preview=st.session_state.get("hb_pilot_preview")
+        if not preview:
+            return
+        hb_pilot_display(preview)
+        if not hb_pilot_ready(preview):
+            st.warning("Deneme için ilan sıfır stoklu, satışa kapalı, kilitsiz ve kampanyasız olmalı; merkezde ürün bulunmalı. Fiyat zaten 650 TL ise önceki deneme ihtimali nedeniyle yeni gönderim engellenir. Hepsiburada panelini kontrol et.")
+            return
+        st.write("**Gönderilecek:** 1 adet stok, 650,00 TL fiyat.")
+        physical=st.checkbox("Fiziksel olarak en az 1 paket ayırdım; 1 makine + 3 yedek (takılı başlıkla toplam 4) ilanını ve barkodu doğruladım.",key="hb_pilot_physical")
+        confirm=st.checkbox("Yalnız bu ilanda 650 TL ve 1 adet gerçek satışa izin veriyorum. Sipariş gelirse depodan manuel düşeceğim.",key="hb_pilot_confirm")
+        if st.button("650 TL / 1 adet gönder",type="primary",disabled=not (physical and confirm),key="hb_pilot_send"):
+            with state["lock"]:
+                if state["inventory"] is not None:
+                    st.warning("Bu uygulama sürecinde daha önce istek gönderildi. Yeniden gönderme.")
+                    return
+                try:
+                    fresh=hb_pilot_current(fetch_rows(get_supabase()))
+                    if fresh!=preview or not hb_pilot_ready(fresh):
+                        st.session_state.pop("hb_pilot_preview",None)
+                        raise ValueError("Ürün veya merkez stok bilgisi değişmiş; yeniden kontrol et.")
+                except ValueError as exc:
+                    st.error(str(exc));return
+                except Exception:
+                    st.error("Gönderim öncesi doğrulama başarısız; hiçbir değişiklik gönderilmedi.");return
+                # POST öncesinde işaretle: zaman aşımında tekrar göndermeyi engelle.
+                attempt={"http":None,"upload_id":None,"error":None}
+                state["inventory"]=attempt
+                try:
+                    status,payload=hb_pilot_api("send")
+                    attempt["http"]=status
+                    attempt["upload_id"]=hb_test_inventory_upload_id(payload)
+                except ValueError as exc:
+                    attempt["error"]=str(exc)
+                except Exception:
+                    attempt["error"]="Gönderim sonucu belirsiz. Hepsiburada panelini kontrol et; yeniden gönderme."
+            st.rerun()
+        return
+    attempt=state["inventory"]
+    if attempt.get("http"):
+        st.info(f"Stok/fiyat isteği HTTP {attempt['http']} ile yanıtlandı. Bu tek başına satışa açıldığı anlamına gelmez.")
+    if attempt.get("upload_id"):
+        st.caption("Inventory Upload ID")
+        st.code(attempt["upload_id"])
+    if attempt.get("error"):
+        st.warning(attempt["error"])
+    if state["activate"]:
+        if state["activate"]["http"]:
+            st.info(f"Satışa açma isteği HTTP {state['activate']['http']} ile yanıtlandı.")
+        if state["activate"]["error"]:
+            st.warning(state["activate"]["error"])
+    if st.button("Canlı sonucu doğrula",type="primary",key="hb_pilot_verify"):
+        with state["lock"]:
+            state["verified"]=None
+            try:
+                state["verified"]=hb_pilot_verify(state)
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception:
+                st.error("Canlı sonuç sorgulanamadı. Yeniden gönderme.")
+    check=state["verified"]
+    if check:
+        current=check["current"]
+        result=check["result"]
+        hb_pilot_display(current)
+        if check.get("status_error"):
+            st.warning("Takip sonucu henüz doğrulanamadı: "+check["status_error"])
+        if result:
+            st.caption("Stok/fiyat yükleme durumu: "+result["status"])
+            if result["issue"]:
+                st.warning("Güncellemede hata veya fiyat doğrulama uyarısı var. Yeniden gönderme.")
+        if hb_pilot_target(current) and current["salable"] and not current["locked"] and not current["promo"]:
+            st.success("Hepsiburada canlı API: ilan satışta, stok 1, fiyat 650 TL olarak doğrulandı. Müşteriye görünen kampanyalı fiyatı ayrıca panelde kontrol et.")
+        elif hb_pilot_target(current) and not current["salable"] and result and result["done"] and not current["locked"] and not current["promo"] and current["center"]>=1 and not state["activate"]:
+            st.info("Stok ve fiyat doğrulandı, ilan hâlâ satışa kapalı.")
+            activate=st.checkbox("Yalnız bu ilanı gerçek müşterilere satışa açmayı onaylıyorum.",key="hb_pilot_activate_confirm")
+            if st.button("Bu tek ilanı satışa aç",type="primary",disabled=not activate,key="hb_pilot_activate"):
+                with state["lock"]:
+                    if state["activate"]:
+                        st.warning("Satışa açma isteği daha önce gönderildi; tekrar gönderme.");return
+                    try:
+                        fresh=hb_pilot_verify(state)
+                        live=fresh["current"]
+                        if live!=current or not fresh["result"] or not fresh["result"]["done"] or not hb_pilot_target(live) or live["salable"] or live["center"]<1 or live["locked"] or live["promo"]:
+                            raise ValueError("Güncel ilan veya takip durumu değişmiş. Satışa açma isteği gönderilmedi.")
+                    except ValueError as exc:
+                        st.error(str(exc));return
+                    except Exception:
+                        st.error("Canlı durum doğrulanamadı. Satışa açma isteği gönderilmedi.");return
+                    activation={"http":None,"error":None}
+                    state["activate"]=activation
+                    state["verified"]=None
+                    try:
+                        status,_=hb_pilot_api("activate")
+                        activation["http"]=status
+                    except ValueError as exc:
+                        activation["error"]=str(exc)
+                    except Exception:
+                        activation["error"]="Satışa açma sonucu belirsiz. Panelden kontrol et; yeniden gönderme."
+                st.rerun()
+        else:
+            st.warning("Satışa açık 1 adet / 650 TL henüz doğrulanmadı. Satış veya farklı bir değişiklik olmuş olabilir. Siparişleri ve HB panelini kontrol et; yeniden stok gönderme.")
+    st.caption("Bu uygulama sürecinde tek stok/fiyat gönderimi ve gerekirse tek açık onaylı aktivasyon yapılır. Sunucu yeniden başlarsa tekrar işlem yapmadan önce HB panelini kontrol et. Testi bitirmek için gerekirse ilanı HB satıcı panelinden satışa kapat. Merkez depo ve diğer satış kanalları değiştirilmez.")
+
+
 def hepsiburada_live_page(rows):
     st.subheader("Hepsiburada Canlı")
-    st.info("CANLI MAĞAZA — sadece okuma. Stok, fiyat, sipariş, paketleme, fatura ve merkez veritabanı değiştirilmez.")
+    st.info("CANLI MAĞAZA — genel listeleme ve sipariş ekranları salt okunur. Yalnız tek ürün satış denemesi ayrı açık onayla HB stok/fiyat veya ilan durumunu değiştirebilir; merkez depo değişmez.")
     try:
         hb_live_config()
     except ValueError as exc:
         st.warning(str(exc))
         return
     st.caption("Canlı bağlantı bilgileri tanımlı. Entegratör yetkisi yalnız sorguyla doğrulanır; anahtarlar gösterilmez.")
-    mode=st.radio("İşlem",["Onaylı eşleştirmeler","Canlı envanteri listele","Tüm ürünleri listele","Paketlenecek siparişleri listele"],horizontal=True,key="hb_live_mode_v2")
+    mode=st.radio("İşlem",["Onaylı eşleştirmeler","Canlı envanteri listele","Tüm ürünleri listele","Paketlenecek siparişleri listele","Tek ürün canlı denemesi"],horizontal=True,key="hb_live_mode_v3")
+    if mode=="Tek ürün canlı denemesi":
+        hb_pilot_panel(rows)
+        return
     if mode=="Onaylı eşleştirmeler":
         hb_approved_panel(rows)
         return
@@ -5221,7 +5504,7 @@ def main():
 
     st.title("📦 Koza Dükkan")
     st.caption("Stok ve ürün yönetimi · 10 pazaryeri · 11 satış kanalı")
-    st.info("Trendyol ve Hepsiburada canlı bağlantıları yalnızca okuma modunda. Otomatik stok eşitleme kapalı; değişiklikler merkezi veritabanına kaydedilir.")
+    st.info("Trendyol ve Hepsiburada genel canlı ekranları salt okunur. Hepsiburada tek ürün denemesi yalnız açık onayla yapılır. Otomatik stok eşitleme kapalıdır.")
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Perakende Satış", "Kâr Hesaplama",
