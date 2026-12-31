@@ -2427,6 +2427,466 @@ def ty_fee_caption(band, platform):
     st.caption(f"{band[3]} · Kargo: {purchase_money(band[2])} · Platform: {purchase_money(platform)} (KDV dahil)")
 
 
+# Hepsiburada: kullanıcının 01.12.2026 tarihli KDV hariç desi PDF'i,
+# kendi barem ekranı (0–200 / 200–400, baremde hizmet bedeli yok)
+# ve Satıcı Üyelik Sözleşmesi Ek.6 (10,99 TL, binde 8 tahsilat).
+HB_CARRIERS=("Aras Kargo","DHL Kargo","HepsiJET","Kolay Gelsin","PTT Kargo","Sürat Kargo",
+             "Yurtiçi Kargo","Ceva Tedarik","Ceva Lojistik","HepsiJET XL","Horoz Lojistik")
+HB_BAREM_CARRIERS=("HepsiJET","Sürat Kargo")
+HB_TARIFF_START=date(2026,12,1)
+HB_BAREM_LOW=Decimal("43.99")
+HB_BAREM_HIGH=Decimal("75.99")
+HB_SERVICE_EXVAT=Decimal("10.99")
+HB_COLLECTION_RATE=Decimal("0.008")
+HB_FEE_VAT=Decimal(20)
+# PDF'den 0..4500 desi: 11 sütunun kuruş değerleri ardışık farklarla sıkıştırılmıştır.
+# 0 değeri yayınlanmamış fiyatı temsil eder (HepsiJET 61+ desi).
+HB_TARIFF_PACKED=(
+    'eNrtnVuSmzAQRf+zFqYKAWqh/W8sAgzGNh5jxg9161SqUpmJ0Jt2c4Xv6WNsKlfXMVa9S38N/3RVbKOvYvC+cq2v+6rrvaur'
+    'vm67vpL0a1cF5zv/r642/vxrumb1c9u1y//0jRtaqCvXD3/Voasa57rKNT5VH/y5YCuVk3poM5Vz/VBhTH1q4rlMaFPP3alM'
+    'lNTLUFd+GEPwSwf+uXqof6gqzk2Gemyxr3wv59q6qUQ8VTYUio1UTdOtuhXqqf9L912XJiZ2rhp6vNQVu3OxKGEula5pnF91'
+    'bZmOehpmO03H0G6UeG7WhWmkYW42LdBQPnXPxbCU88GdZ2SctaFciOkHScNdD3Vq0U/1+bFvY7m6OTcrXqZy/rI6l1rtusti'
+    'fu7dWGyoLaTfpm2zXohYtVOZdcHe9Wnpu3U5f+qZm2dlGu6wtL3vLmtsxoE06xqnkk1or0r6ZePNY0nLMez+5rxdumFv9NeD'
+    'mWpMVZ5rdOPir9ZurnEo3vt122kl+2W2h4Kh9sPguuvhDLdDuNgOU+OpZFiNJqY76qLcqWlXpwv6blWunsrJVbGuatv6vB9c'
+    'm27YqcLuYtS1tFUXVzvCNWnHTiWbizrrabXXt91wt96u9lin60RWdfpTN117WWcq6fvVsH13U+NULvW+9vVqbWqp2jESTKvd'
+    'DD+6tCbBD62LG/8KadvJfIGfLvBzeRfadM+1rR9uHX8qHuW6/uaqfBeHWBPn8v1v5WWuvz7VHxu3q36pT+Vdd13ebfU/zc9U'
+    'vrvp/zTjjb/sfziVb9t9/Y9z/fFqOm/6M9bv5/qngP9L/+PY9WW8/cP5GZd37n8/fmzcLe/n/rj787/uTz/U30yh9FS+vlP+'
+    'znzW/aP5Gfu/1D+ul5PG3+uSLE3Ml7T1dIn8OkvjKOR0ifiNSzZbcXMrY3i7vqTdHMu898YIf6cVvz2WcbnnS/zGWG5WxIfG'
+    'PRjMsipzEEjhsNszZ+1qzlJ3Nq4J15urv2gmbCxNt9lKmC8ZP5iuLvGbIed0iW/b2znzV5tyigenm2pKz35pY1mXefDt+DH4'
+    'yxX99XQ1Tn4f+s0O8xvL+COhmz6GLzfyvF/mD2m5vnBrLPOqDPtzfYm/vmRZlTmKOu/ut+I3PwhaF0//ea9j58F0pwno9w5F'
+    'Tle40HQPrrmJkOl39Y5rpnbcvXb8/dHEPe347aV5Zjz9ZTsPZnq8MZf1fKKd+abZMW9y/Wk9/e5xO+O8zXEmuH7HXD/Rjr+z'
+    'D6Z2/J5bx+8ejyzBpr83nvv7bYm1j9tZAs55vz2cNznQzjl4uj3juQoGV/P2YK6nmLN/3jbun/fuN9c9vz6+fy4eDMW9232f'
+    'LvPmwnPxIF7EkH3xoFl/Ut+M5/5+O8eQXffCZUawb02n8XTP79HzfhsSmMd7tLmMIXH3ePyS4cTd+21Z2PVU/6Snalf9tDKm'
+    'pD9Ohsfy4aofF/r0i2bIb07Xpf6EULentuqUXqanwjGXGRPEsa1u2Kw+zveDpEKu6/vlmnq4RjavmedBhn/dXLNuR27bSU/L'
+    'F9e4++2c+9bu7tvv7YSXtRNePp5M562+P2/hXjt7+jaosTvbOY8nPGhna97c83Ow2c6DOTjSzqE17Z6ft9g96Js8bsftuRcO'
+    '9O2JdiSLdrbnLfzazl/XZ+8+yDkmhg/dp++IO3LgXmgOjEcOzNsL2qkPzNuemPjmds7jiQfiWzwQe+OBz8YD7WzmVXIgfwt/'
+    '/PyRnfnBX+NB+FM7kkU7T87BkZzvXTnFEznf6+fgr2sqKvZO+Pb61Afubfem54WXtfONNZU/tfPSe0FVTJQDMVFHfHtpPHiX'
+    'FlBcTJR89k7Onwsvzvm+HhOznzfLcxA+9LygPFf+2jOT8LzwrnnLPiZ+N+cr93nhb7lLMXPgjOXKH42J+nI+NJRcYuI3cj40'
+    'FBsxUcvzgo6cryz9INPnBWJiFvHtpbkyGorac7Ov58poKFmcm73+jAUNxbaGcmQOiIlZ6QeqNBTlMTH7fCd86L00fTnfkXel'
+    'grFzs/c+M6GhlKuh6Mv5bDwvoKF8I/YGYzmf3ncwLGsoFmKivpyvXA0lt3cwtOydN+XKaChZxLf3vreOhoKGQkzUlPPl9966'
+    '8LyQ03ciVWkon//OUDB2bvb67/ahoZjKlb927iw8L7xVj0dDMZUrq3pPVXheMBETtXzPVcp7Xsg+JurL+b6eK6OhoKGgoSjx'
+    'ldJy5pqbhqIvvr33zFXQUJTkfDbe3ZdCNZTvfmeo3Jgoxs5c0VDy1g/E2HvraChazs3QUN595irGzlwt+CsbypUz8F0py1/Z'
+    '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'
+    'oZTMc8Vz3h6fCc/5AjSUAj3nYVzDuIbnir8yGgr+ylq+5wq3Dz7TV/N4+ExZ5cpw+9BQzGoo8FzRUPBXRkMxyGciJhpl1uE5'
+    'n7d+gL8yjGv8ldFQ9J6boaGUfOYKnylvv3VBQ9GeK+M5D+Na3Zlrqf7KWvzWhTPX7PyV0VDQUIiJ8JmIifgrl6Kh4K+MhpK7'
+    'V5hw5sp5IxpKqfqBeQ2lQD4T/srwmRSfm8G4fvd76wVy+9BQ0FDguRITrfKZ8Jw36q9MTMRfGcb1977nKpy5wrhWc26GhoKG'
+    'AuNauzcQjGtTuTL+yvYY13D70FDQUDhvREOxy2fCc94en4mYCJ8JxjX+ymgoaChoKGgoaCgKvYHwnC+ez4TnvD0+E9w+GNcf'
+    'Z1yjoeh5bx0NBQ0Ff+Xscj64ffCZ1J25wmfK2zdC0FDQUNBQYFwb5TOV6q8Mnwl/ZRjXn9VQ8JyHcY2GAuMaDQUNBX9l+Ez4'
+    'K5vmM2UfD+AzERNhXKOhwLgu48wVf2U0FPyVy/ach89ETITPBLcPDQUNRYuGgr8y542ZzsF/mHhMDw=='
+)
+# 31.12.2026 HB satış bilgisi Excel'inden yalnız onaylı ilanların komisyonu.
+# (merkez SKU: (barkod, yüzde)); canlı oran değildir, değiştirilebilir.
+HB_COMMISSION_SNAPSHOT={'KD-0723': ('3014260107246', '17'),
+ 'KD-0724': ('3014260107277', '17'),
+ 'KD-0726': ('3014260243531', '17'),
+ 'KD-0728': ('3014260331306', '17'),
+ 'KD-0729': ('3014260782849', '17'),
+ 'KD-0733': ('3574661450933', '17'),
+ 'KD-0746': ('3600523193332', '17'),
+ 'KD-0748': ('3600523193363', '17'),
+ 'KD-0749': ('3600523388158', '17'),
+ 'KD-0750': ('3600523834365', '15'),
+ 'KD-0760': ('4005900008862', '17'),
+ 'KD-0794': ('4015400336709', '17'),
+ 'KD-0804': ('4210201220718', '17'),
+ 'KD-0805': ('4210201314639', '14.5'),
+ 'KD-0817': ('4210201387374', '14.5'),
+ 'KD-0821': ('4210201427087', '14.5'),
+ 'KD-0822': ('4210201434962', '14.5'),
+ 'KD-0833': ('5000394150393', '13.56'),
+ 'KD-0838': ('7702018020676', '17'),
+ 'KD-0839': ('7702018037155', '17'),
+ 'KD-0841': ('7702018084906', '17'),
+ 'KD-0842': ('7702018085514', '17'),
+ 'KD-0844': ('7702018085927', '17'),
+ 'KD-0845': ('7702018273386', '17'),
+ 'KD-0846': ('7702018301744', '17'),
+ 'KD-0847': ('7702018334919', '17'),
+ 'KD-0848': ('7702018390816', '17'),
+ 'KD-0849': ('7702018412488', '17'),
+ 'KD-0850': ('7702018457281', '17'),
+ 'KD-0852': ('7702018462513', '17'),
+ 'KD-0853': ('7702018462544', '17'),
+ 'KD-0854': ('7702018469765', '17'),
+ 'KD-0858': ('7702018518128', '17'),
+ 'KD-0860': ('7702018578221', '17'),
+ 'KD-0863': ('7702018578283', '17'),
+ 'KD-0867': ('7702018866984', '17'),
+ 'KD-0868': ('7702018867011', '17'),
+ 'KD-0869': ('7702018867059', '17'),
+ 'KD-0870': ('7702018886364', '17'),
+ 'KD-0877': ('8006530030465', '17'),
+ 'KD-0878': ('8006530101271', '17'),
+ 'KD-0882': ('8006540478158', '13'),
+ 'KD-0883': ('8006540646243', '15'),
+ 'KD-0891': ('8006540845721', '17'),
+ 'KD-0892': ('8006540845851', '17'),
+ 'KD-0893': ('8006540845950', '17'),
+ 'KD-0894': ('8006540846018', '17'),
+ 'KD-0895': ('8006540846063', '17'),
+ 'KD-0899': ('8421225306555', '19.49'),
+ 'KD-0900': ('8421225306579', '19.49'),
+ 'KD-0906': ('8681291001451', '17'),
+ 'KD-0907': ('8681291001727', '17'),
+ 'KD-0916': ('8681291341410', '17'),
+ 'KD-0927': ('8683130022559', '17'),
+ 'KD-0955': ('8684350167082', '17'),
+ 'KD-0970': ('8690637811470', '17'),
+ 'KD-0971': ('8690637811593', '17'),
+ 'KD-0988': ('8697404774723', '13'),
+ 'KD-0992': ('8697916018964', '17'),
+ 'KD-1004': ('8700216066556', '17'),
+ 'KD-1020': ('8700216348973', '14.5'),
+ 'KD-1022': ('8700216356794', '17'),
+ 'KD-1023': ('8700216357227', '17'),
+ 'KD-1026': ('8700216392389', '17'),
+ 'KD-1046': ('8700216639484', '17'),
+ 'KD-1052': ('8700216820400', '12'),
+ 'KD-1053': ('8700216873284', '17'),
+ 'KD-1054': ('8700216873727', '17'),
+ 'KD-1055': ('8700216878333', '17'),
+ 'KD-1060': ('8700216946377', '17'),
+ 'KD-1061': ('8700216946414', '17'),
+ 'KD-1062': ('8700216946438', '17'),
+ 'KD-1065': ('8700216986502', '17'),
+ 'KD-1070': ('8720181153617', '17')}
+
+
+@st.cache_data(show_spinner=False)
+def hb_tariff_table():
+    import zlib
+    raw=zlib.decompress(base64.b64decode(HB_TARIFF_PACKED)).decode("ascii")
+    table=[]
+    prev=[0]*11
+    for line in raw.splitlines():
+        deltas=tuple(int(x) for x in line.split(","))
+        if len(deltas)!=11:
+            raise ValueError("Hepsiburada kargo tarifesi okunamadı.")
+        prev=[a+b for a,b in zip(prev,deltas)]
+        if any(v<0 for v in prev):
+            raise ValueError("Hepsiburada kargo tarifesi okunamadı.")
+        table.append(tuple(prev))
+    if len(table)!=4501:
+        raise ValueError("Hepsiburada kargo tarifesi okunamadı.")
+    return tuple(table)
+
+
+def hb_gross_fee(net):
+    return (net*(1+HB_FEE_VAT/100)).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP)
+
+
+def hb_fee_bands(carrier,desi,eligible,normal_service=None):
+    if carrier not in HB_CARRIERS or type(desi) is not int or not 0<=desi<=4500:
+        raise ValueError("Kargo firması veya faturaya esas tam desiyi kontrol et.")
+    cents=hb_tariff_table()[desi][HB_CARRIERS.index(carrier)]
+    if cents<=0:
+        raise ValueError("Bu kargo firması/desi için PDF'de fiyat yok. Başka firma veya manuel hesap seç.")
+    normal=hb_gross_fee(Decimal(cents)/100)
+    service=hb_gross_fee(HB_SERVICE_EXVAT) if normal_service is None else normal_service
+    if service<0:
+        raise ValueError("Hizmet bedeli negatif olamaz.")
+    if eligible and carrier in HB_BAREM_CARRIERS:
+        return [(Decimal(0),Decimal(200),hb_gross_fee(HB_BAREM_LOW),Decimal(0),"Alt barem"),
+                (Decimal(200),Decimal(400),hb_gross_fee(HB_BAREM_HIGH),Decimal(0),"Üst barem"),
+                (Decimal(400),None,normal,service,"Desi tarifesi")]
+    return [(Decimal(0),None,normal,service,"Desi tarifesi")]
+
+
+def hb_order_amounts(price,qty,vat,discount=Decimal(0)):
+    # Hepsiburada'nın kendisinin karşıladığı indirim: müşteri az öder,
+    # satıcı liste fiyatı kadar gelir elde eder (örnek HB hakediş ekranına göre).
+    gross=(price*qty).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP)
+    if discount<0 or discount>=gross:
+        raise ValueError("HB'nin karşıladığı indirim, toplam liste fiyatından düşük olmalı.")
+    buyer=gross-discount
+    buyer_net=buyer-profit_vat_part(buyer,vat)
+    return gross,buyer,buyer_net
+
+
+def hb_collection_fee(price,qty,vat,discount=Decimal(0)):
+    # Tahsilat, müşterinin ödediği KDV hariç tutarın %0,8'i + %20 KDV.
+    _,_,buyer_net=hb_order_amounts(price,qty,vat,discount)
+    base=(buyer_net*HB_COLLECTION_RATE).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP)
+    return hb_gross_fee(base)
+
+
+def hb_profit_band(bands,price,qty,discount=Decimal(0)):
+    # Barem için müşterinin KDV dahil sipariş tutarı esas alınır.
+    gross=(price*qty).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP)-discount
+    if gross<=0:
+        raise ValueError("Müşterinin ödediği tutar pozitif olmalı.")
+    return next(b for b in bands if b[0]<=gross and (b[1] is None or gross<b[1]))
+
+
+def hb_profit_expenses(expenses,band,collection):
+    return [("Kargo",band[2],HB_FEE_VAT),("Hizmet bedeli",band[3],HB_FEE_VAT),
+            ("Tahsilat yönetim bedeli (%0,8 + KDV)",collection,HB_FEE_VAT),*expenses]
+
+
+def hb_profit_result(cost,price,common,bands):
+    qty,rate,amount,product_vat,commission_vat,expenses,withholding,discount=common
+    gross,buyer,buyer_net=hb_order_amounts(price,qty,product_vat,discount)
+    band=hb_profit_band(bands,price,qty,discount)
+    fee=hb_collection_fee(price,qty,product_vat,discount)
+    # Komisyon indirim öncesi liste fiyatından hesaplanır.
+    # Muhasebe kârı için destek dahil gelir ürünün KDV oranında varsayılır.
+    # Stopaj ise gönderilen gerçek örnek gibi müşterinin net ödeme tutarından ayrılır.
+    result=simple_profit_result(cost,price,qty,rate,amount,product_vat,commission_vat,
+                                hb_profit_expenses(expenses,band,fee),False)
+    stopaj=(buyer_net*Decimal("0.01")).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP) if withholding else Decimal(0)
+    commission=result["lines"][1][1]
+    # HB hakedişinde kesilmiş stopaj, tahmini gelir vergisinin peşin ödemesidir.
+    # Kârdan ikinci defa düşülmez; kalan vergi karşılığı ayrı gösterilir.
+    result.update({"stopaj":stopaj,"conservative":result["after_tax"],
+                   "hb_tax_remaining":max(Decimal(0),result["tax"]-stopaj),
+                   "hb_tax_credit":max(Decimal(0),stopaj-result["tax"]),
+                   "hb_discount":discount,"hb_customer_gross":buyer,"hb_customer_net":buyer_net,
+                   "hb_hakediş":gross-commission-band[2]-band[3]-fee-stopaj})
+    result["margin"]=result["conservative"]/result["net_sales"]*100 if result["net_sales"]>0 else Decimal(0)
+    return result,band,fee
+
+
+def hb_profit_target(cost,common,bands,goal_unit=None,goal_margin=None):
+    # Her barem için kargo ve hizmet ayrı. Tahsilat bedeli yeni fiyata göre yeniden hesaplanır.
+    qty,rate,amount,product_vat,commission_vat,expenses,withholding,discount=common
+    cent=Decimal("0.01")
+    max_price=Decimal("9999999999.99")
+    sales_factor=Decimal(100)/(100+product_vat)
+    variable_commission=rate/(100+commission_vat) if rate is not None else Decimal(0)
+    effective_slope=Decimal("0.75")*(sales_factor-variable_commission-sales_factor*HB_COLLECTION_RATE)
+    # Stopaj yalnız hakediş ve mahsup gösterimine etki eder, kâr hedefine değil.
+    if goal_margin is not None:
+        effective_slope-=sales_factor*goal_margin/100
+    if effective_slope<=0:
+        return None
+    purchase=(cost*qty).quantize(cent,rounding=ROUND_HALF_UP)
+    goal=goal_unit*qty if goal_unit is not None else Decimal(0)
+    options=[]
+    for band in bands:
+        fixed=purchase-profit_vat_part(purchase,product_vat)
+        if amount is not None:
+            fixed+=amount-profit_vat_part(amount,commission_vat)
+        fixed+=sum((v-profit_vat_part(v,tax) for _,v,tax in
+                    [("Kargo",band[2],HB_FEE_VAT),("Hizmet",band[3],HB_FEE_VAT),*expenses]),Decimal(0))
+        floor=ty_minimum_band_price(discount+max(cent,band[0]),qty,product_vat,False)
+        ceiling=min(max_price,ty_minimum_band_price(discount+band[1],qty,product_vat,False)-cent) if band[1] is not None else max_price
+        if floor>ceiling:
+            continue
+        # Sabit, HB tarafından ödenen indirim komisyon/gross geliri düşürmez.
+        # Müşterinin ödediği tutar üzerinden hesaplanan tahsilat bedelini azaltır.
+        discount_benefit=sales_factor*discount*Decimal("0.75")*HB_COLLECTION_RATE
+        denom=qty*effective_slope
+        ideal=(fixed*Decimal("0.75")+goal-discount_benefit)/denom
+        # Kuruş yuvarlama sapmaları için düşük tahminden başlayıp gerçek formülü denetle.
+        # Uç düşük eğimde güvenli üst tahmini kullan (daha yüksek öneri olabilir).
+        buffer=Decimal("0.20")/denom
+        if buffer/cent<=Decimal(25000):
+            start=max(floor,cent,(ideal-buffer).quantize(cent,rounding=ROUND_CEILING))
+        else:
+            start=max(floor,cent,(ideal+buffer).quantize(cent,rounding=ROUND_CEILING))
+        if start>ceiling:
+            # Dar bir baremde üst sınırı mutlaka test et.
+            start=ceiling
+        price=start
+        for _ in range(50005):
+            if price>ceiling:
+                break
+            result,actual,_=hb_profit_result(cost,price,common,bands)
+            if actual==band and result["conservative"]>=goal and (goal_margin is None or result["margin"]>=goal_margin):
+                options.append(price);break
+            price+=cent
+    return min(options) if options else None
+
+
+def hb_profit_caption(band,fee):
+    st.caption(f"{band[4]} · Kargo: {purchase_money(band[2])} · Hizmet: {purchase_money(band[3])} · Tahsilat: {purchase_money(fee)} (KDV dahil)")
+
+
+def hb_profit_details(result,product_vat,withholding):
+    with st.expander("Hesap ayrıntıları",expanded=False):
+        records=[
+            {"İşlem":"Müşterinin ödediği tutar (KDV dahil)","Tutar (TL)":float(result["hb_customer_gross"])},
+            {"İşlem":"Hepsiburada'nın karşıladığı indirim","Tutar (TL)":float(result["hb_discount"])},
+            {"İşlem":"Liste fiyatı / satıcı brüt geliri","Tutar (TL)":float(result["gross"])},
+        ]
+        records.extend({"İşlem":label,"Tutar (TL)":-float(value)} for label,value,vat in result["lines"])
+        records.extend([
+            {"İşlem":"KDV farkı","Tutar (TL)":-float(result["vat_difference"])},
+            {"İşlem":"KDV hariç vergi öncesi kâr","Tutar (TL)":float(result["pre_tax"])},
+            {"İşlem":"Gelir vergisi karşılığı (%25)","Tutar (TL)":-float(result["tax"])},
+            {"İşlem":"Vergi sonrası tahmini net kâr","Tutar (TL)":float(result["conservative"])},
+            {"İşlem":"HB'nin kestiği stopaj (%1)" if withholding else "HB stopajı (kapalı)","Tutar (TL)":float(result["stopaj"])},
+            {"İşlem":"Stopaj mahsup edildikten sonra kalan tahmini gelir vergisi","Tutar (TL)":float(result["hb_tax_remaining"])},
+            {"İşlem":"Tahmini HB hakedişi (stopaj düşülmüş)","Tutar (TL)":float(result["hb_hakediş"])},
+        ])
+        st.dataframe(pd.DataFrame(records),hide_index=True,use_container_width=True,
+                     column_config={"Tutar (TL)":st.column_config.NumberColumn(format="%.2f TL")})
+        st.caption(f"Müşteri ödemesi KDV hariç: {purchase_money(result['hb_customer_net'])} · Satıcının KDV hariç geliri: {purchase_money(result['net_sales'])} · Tahmini indirilecek KDV: {purchase_money(result['input_vat'])}.")
+        if result["hb_tax_credit"]>0:
+            st.caption(f"Tahmini vergi karşılığını aşan stopaj: {purchase_money(result['hb_tax_credit'])}. Dönemsel mahsup/iade şartlarına tabidir; anında nakit gelir değildir.")
+        st.caption("HB hakedişinde stopaj düşülmüştür; kârdan tekrar düşülmez. Muhasebe kârı için HB indirim desteği de ürün KDV oranında varsayılmıştır; destek faturası/vergi uygulamasını mali müşavirinle doğrula.")
+
+
+def hb_profit_page(item,cost,product_vat):
+    sku=text(item.get("sku"))
+    key="hb_profit_"+sku
+    st.markdown("#### Masraflar")
+    st.caption("Liste fiyatı ile Hepsiburada'nın müşteriye sağladığı indirim ayrı hesaplanır. Tek paket. Hiçbir fiyat veya stok kaydedilmez.")
+    commission=HB_COMMISSION_SNAPSHOT.get(sku)
+    snapshot_rate=commission[1] if commission and text(item.get("barcode"))==commission[0] else ""
+    a,b=st.columns(2)
+    mode=a.radio("Komisyon biçimi",["Yüzde (%)","Tutar (TL)"],horizontal=True,key=key+"_mode")
+    comm_text=b.text_input("Komisyon (%)" if mode=="Yüzde (%)" else "Komisyon tutarı (TL)",
+                           value=snapshot_rate if mode=="Yüzde (%)" else "",placeholder="Güncel oranı gir",key=key+"_comm_"+mode)
+    if snapshot_rate and mode=="Yüzde (%)":
+        st.caption(f"31.12.2026 Hepsiburada Excel'indeki komisyon: %{snapshot_rate} + KDV varsayımıyla. Canlı oran değildir; güncel panel oranıyla değiştirebilirsin.")
+    discount_text=st.text_input("Hepsiburada'nın karşıladığı indirim (sipariş toplamı, TL)",value="0",key=key+"_hb_discount",
+                                help="Yalnız HB'nin satıcıya ödediği destek tutarı. Satıcı tarafından karşılanan indirimi buraya yazma; liste fiyatını net satıcı satış fiyatına göre gir.")
+    tariff_mode=st.radio("Kargo ve hizmet bedeli",["Hepsiburada otomatik tarife","Manuel"],horizontal=True,key=key+"_tariff")
+    bands=None
+    qty=1
+    carrier=None
+    eligible=False
+    desi=1
+    try:
+        if tariff_mode=="Hepsiburada otomatik tarife":
+            a,b=st.columns(2)
+            carrier=a.selectbox("Kargo firması",HB_CARRIERS,index=2,key=key+"_carrier")
+            desi=b.number_input("Paket desisi (faturaya esas)",min_value=0,max_value=4500,value=1,step=1,key=key+"_desi")
+            eligible=False
+            if carrier in HB_BAREM_CARRIERS:
+                eligible=st.checkbox("Barem şartlarını sağlıyorum (0–1 gün termin ve barem destekli gönderi)",value=False,key=key+"_barem")
+            else:
+                st.caption("Bu kargo firmasında barem desteği yok; desi tarifesi uygulanır.")
+            with st.expander("Hizmet bedeli özel durum ayarı",expanded=False):
+                service_override=st.checkbox("Barem dışındaki hizmet bedelim farklı",value=False,key=key+"_override_service")
+                override_text=st.text_input("Barem dışı hizmet bedeli (KDV dahil TL)",value="0",key=key+"_override_service_value") if service_override else ""
+            service_value=profit_decimal(override_text,"Hizmet bedeli") if service_override else None
+            bands=hb_fee_bands(carrier,int(desi),eligible,service_value)
+            if eligible:
+                st.caption("KDV dahil müşteri siparişi: 0–199,99 TL → 52,79 TL kargo; 200–399,99 TL → 91,19 TL kargo. Her iki baremde hizmet bedeli 0 TL. 400 TL'den itibaren desi + "+purchase_money(bands[-1][3])+" hizmet.")
+            else:
+                st.caption(f"Desi kargosu: {purchase_money(bands[-1][2])} · Hizmet: {purchase_money(bands[-1][3])} (KDV dahil).")
+            st.caption("Kaynak: 01.12.2026 HB kargo PDF'i ve barem duyurusu. İleri tarihli tarife, mağaza özel anlaşmaları veya ek taşıma ücretleri farklıysa manuel seç.")
+        else:
+            a,b=st.columns(2)
+            sh=a.text_input("Kargo (KDV dahil TL)",placeholder="Kargo tutarı",key=key+"_manual_shipping")
+            svc=b.text_input("Hizmet bedeli (KDV dahil TL)",value="13,19",key=key+"_manual_service")
+            if text(sh) and text(svc):
+                bands=[(Decimal(0),None,profit_decimal(sh,"Kargo"),profit_decimal(svc,"Hizmet bedeli"),"Manuel tarife")]
+    except ValueError as exc:
+        st.warning(str(exc));bands=None
+    a,b=st.columns(2)
+    invoice_text=a.text_input("Fatura kesim bedeli (TL)",value="0",key=key+"_invoice")
+    packing_text=b.text_input("Paketleme (TL)",value="0",key=key+"_packing")
+    st.caption("Tahsilat yönetim bedeli: KDV hariç siparişin %0,8'i + %20 KDV (otomatik).")
+    with st.expander("Diğer ayarlar",expanded=False):
+        qty=st.number_input("Sipariş adedi",min_value=1,max_value=100000,value=1,step=1,key=key+"_qty")
+        other_text=st.text_input("Diğer giderler (KDV dahil TL)",value="0",key=key+"_other")
+        stopaj=st.checkbox("HB hakedişine %1 stopaj kesintisi dahil et",value=True,key=key+"_stopaj")
+        st.caption("Stopaj net kârdan ikinci kez düşülmez.")
+        commission_excluded=st.checkbox("Girilen komisyon yüzdesi KDV hariç",value=True,key=key+"_comm_excl") if mode=="Yüzde (%)" else False
+        commission_vat_text=st.text_input("Komisyon KDV (%)",value="20",key=key+"_comm_vat")
+        a,b,c=st.columns(3)
+        inv_vat=a.text_input("Fatura KDV (%)",value="20",key=key+"_inv_vat")
+        pack_vat=b.text_input("Paketleme KDV (%)",value="20",key=key+"_pack_vat")
+        other_vat=c.text_input("Diğer gider KDV (%)",value="20",key=key+"_other_vat")
+        st.caption("Komisyon, liste fiyatından hesaplanır; paneldeki oran varsayılan olarak KDV hariçtir (örneğin %14,5 → KDV dahil %17,4). KDV dahil oran giriyorsan kutuyu kaldır. Tahsilat, stopaj ve barem müşterinin ödediği tutardan hesaplanır. Birden fazla paket, iade veya özel kesinti varsa manuel hesapla.")
+    common=None
+    if not text(comm_text):
+        st.info("Komisyon oranını veya tutarını gir. Komisyon yoksa 0 yaz.")
+    elif bands is None:
+        st.info("Kargo ve hizmet bedeli bilgilerini tamamla.")
+    else:
+        try:
+            commission_vat=profit_decimal(commission_vat_text,"Komisyon KDV","100")
+            rate=None
+            amount=None
+            if mode=="Yüzde (%)":
+                rate=profit_decimal(comm_text,"Komisyon","100",places=4)
+                if commission_excluded:
+                    rate*=1+commission_vat/100
+                if rate>=100:
+                    raise ValueError("KDV dahil komisyon oranı %100'den düşük olmalı.")
+            else:
+                amount=profit_decimal(comm_text,"Komisyon tutarı")
+            expenses=[("Fatura kesim bedeli",profit_decimal(invoice_text,"Fatura"),profit_decimal(inv_vat,"Fatura KDV","100")),
+                      ("Paketleme",profit_decimal(packing_text,"Paketleme"),profit_decimal(pack_vat,"Paketleme KDV","100")),
+                      ("Diğer giderler",profit_decimal(other_text,"Diğer gider"),profit_decimal(other_vat,"Diğer KDV","100"))]
+            discount=profit_decimal(discount_text,"Hepsiburada indirimi")
+            common=(int(qty),rate,amount,product_vat,commission_vat,expenses,stopaj,discount)
+        except ValueError as exc:
+            st.error(str(exc))
+    st.divider()
+    left,right=st.columns(2)
+    with left:
+        st.markdown("#### Satıştan ne kalır?")
+        price_text=st.text_input("Liste fiyatı (KDV dahil birim TL)",value=format_number(item.get("hepsiburada"),2),key=key+"_price")
+        if common is not None and text(price_text):
+            try:
+                price=profit_decimal(price_text,"Satış fiyatı","9999999999.99")
+                if price<=0:
+                    raise ValueError("Pozitif satış fiyatı gir.")
+                result,band,fee=hb_profit_result(cost,price,common,bands)
+                hb_profit_caption(band,fee)
+                st.caption(f"Müşteri ödemesi: {purchase_money(result['hb_customer_gross'])} · Tahmini HB hakedişi: {purchase_money(result['hb_hakediş'])}")
+                st.metric("Vergi sonrası tahmini net kâr / ürün",purchase_money(result["conservative"]/qty))
+                st.caption(f"KDV hariç satışa göre kâr oranı: %{result['margin']:.2f}")
+                if qty>1:
+                    st.write("Toplam sipariş kârı:",purchase_money(result["conservative"]))
+                if result["conservative"]<0:
+                    st.error("Bu satışta tahmini zarar var.")
+                hb_profit_details(result,product_vat,stopaj)
+            except ValueError as exc:
+                st.error(str(exc))
+    with right:
+        st.markdown("#### Hedef kâr için kaça satmalıyım?")
+        target_mode=st.radio("Hedef türü",["Net TL / ürün","Kâr oranı (%)"],horizontal=True,key=key+"_target_mode")
+        target_text=st.text_input("Ürün başına hedef net kâr (TL)" if target_mode=="Net TL / ürün" else "Hedef kâr oranı (%)",value="15" if target_mode=="Net TL / ürün" else "20",key=key+"_target_"+target_mode)
+        if common is not None and text(target_text):
+            try:
+                is_amount=target_mode=="Net TL / ürün"
+                goal=profit_decimal(target_text,"Hedef kâr","999999999.99" if is_amount else "99.99")
+                suggested=hb_profit_target(cost,common,bands,goal_unit=goal if is_amount else None,goal_margin=None if is_amount else goal)
+                if suggested is None:
+                    st.warning("Seçilen giderlerle geçerli hedef fiyat bulunamadı.")
+                else:
+                    result,band,fee=hb_profit_result(cost,suggested,common,bands)
+                    hb_profit_caption(band,fee)
+                    st.caption(f"Müşteri ödemesi: {purchase_money(result['hb_customer_gross'])} · Tahmini HB hakedişi: {purchase_money(result['hb_hakediş'])}")
+                    st.metric("Önerilen birim liste fiyatı (KDV dahil)",purchase_money(suggested))
+                    st.caption(f"Ürün başına tahmini net kâr: {purchase_money(result['conservative']/qty)} · Kâr oranı: %{result['margin']:.2f}")
+                    if qty>1:
+                        st.write("Toplam sipariş kârı:",purchase_money(result["conservative"]))
+                    hb_profit_details(result,product_vat,stopaj)
+            except ValueError as exc:
+                st.error(str(exc))
+    st.caption("KDV hariç pozitif kârdan %25 tahmini gelir vergisi ayrılır. HB'nin %1 stopajı hakedişte kesilir, tahmini gelir vergisine mahsup edilir ve net kârdan ikinci kez düşülmez. Gerçek dönem vergisi değişebilir. İade, özel kampanyalar ve girilmeyen giderler dahil değildir. Alış, satış veya stok kayıtları değişmez.")
+
+
 def profit_page(rows):
     st.subheader("Kâr Hesaplama")
     query=st.text_input("Ürün adı, barkod veya SKU ara",key="simple_profit_search")
@@ -2451,6 +2911,9 @@ def profit_page(rows):
         if not st.checkbox("0 TL alış maliyetinin doğru olduğunu onaylıyorum.",key="simple_profit_zero_"+sku):
             return
     channel=st.selectbox("Pazaryeri / mağaza",list(CHANNELS),format_func=lambda k:CHANNELS[k],key="simple_profit_channel")
+    if channel=="hepsiburada":
+        hb_profit_page(item,cost,product_vat)
+        return
     key="simple_profit_"+sku+"_"+channel
     st.markdown("#### Masraflar")
     st.caption("KDV dahil tutarlar. Giderleri siparişin tamamı için gir.")
