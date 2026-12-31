@@ -4504,14 +4504,13 @@ def bizimhesap_page():
     if report and report.get("service") == kind:
         status = report.get("response", {}).get("http_status")
         st.success("Destek raporu hazır.")
-        a,b=st.columns(2)
-        a.metric("HTTP durum kodu", str(status) if status is not None else "Yanıt yok")
-        b.write("Ölçülen public IP:", report.get("public_ip") or "Ölçülemedi")
-        st.caption("Raporu kontrol edip Bizim Hesap desteğine e-posta eki olarak gönder. Başarılı yanıtların ürün kayıtları rapora eklenmez.")
         st.download_button("Destek JSON dosyasını indir",
                            data=json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"),
                            file_name="bizimhesap_destek_"+kind+".json",mime="application/json",
                            key="bizimhesap_support_download_"+kind)
+        st.metric("HTTP durum kodu", str(status) if status is not None else "Yanıt yok")
+        st.text("Ölçülen public IP: " + str(report.get("public_ip") or "Ölçülemedi"))
+        st.caption("Raporu kontrol edip Bizim Hesap desteğine e-posta eki olarak gönder. Başarılı yanıtların ürün kayıtları rapora eklenmez.")
         with st.expander("Raporu görüntüle ve kontrol et"):
             st.json(report)
     st.caption("Fatura gönderme kapalıdır. Fatura taslağı, mevcut cari ve ürün eşleştirmesi ve test ortamı doğrulandıktan sonra ayrıca kurulacaktır.")
