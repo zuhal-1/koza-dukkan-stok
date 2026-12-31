@@ -2658,16 +2658,18 @@ def hb_profit_result(cost,price,common,bands):
                                 hb_profit_expenses(expenses,band,fee),False)
     stopaj=(buyer_net*Decimal("0.01")).quantize(Decimal("0.01"),rounding=ROUND_HALF_UP) if withholding else Decimal(0)
     commission=result["lines"][1][1]
-    # HB hakedişinde kesilmiş stopaj, tahmini gelir vergisinin peşin ödemesidir.
-    # Kârdan ikinci defa düşülmez; kalan vergi karşılığı ayrı gösterilir.
+    # Kullanıcının talebiyle fiyatlandırmada tam vergi karşılığına ek olarak
+    # hakediş stopajı da ihtiyat payı olarak ayrılır. Muhasebe kârı değildir.
     # Kullanıcının fiyatlandırma varsayımı: brüt masraf sonrası kazancı
     # sabit %20 KDV ile sadeleştir; gerçek ürün/gider KDV hesabını karıştırma.
     cent=Decimal("0.01")
     pricing_gross=result["gross"]-result["costs"]
     pricing_base=(pricing_gross/Decimal("1.20")).quantize(cent,rounding=ROUND_HALF_UP)
     pricing_tax=(max(Decimal(0),pricing_base)*Decimal("0.25")).quantize(cent,rounding=ROUND_HALF_UP)
-    pricing_net=pricing_base-pricing_tax
+    pricing_after_tax=pricing_base-pricing_tax
+    pricing_net=pricing_after_tax-stopaj
     result.update({"stopaj":stopaj,"conservative":pricing_net,
+                   "pricing_after_tax":pricing_after_tax,
                    "pricing_gross":pricing_gross,"pricing_base":pricing_base,"pricing_tax":pricing_tax,
                    "hb_tax_remaining":max(Decimal(0),pricing_tax-stopaj),
                    "hb_tax_credit":max(Decimal(0),stopaj-pricing_tax),
@@ -2687,8 +2689,9 @@ def hb_profit_target(cost,common,bands,goal_unit=None,goal_margin=None):
     # Hedef, ana ekrandaki sabit %20 KDV ve %25 vergi varsayımına göre.
     pricing_factor=Decimal("0.75")/Decimal("1.20")
     gross_collection_factor=sales_factor*HB_COLLECTION_RATE*(1+HB_FEE_VAT/100)
-    effective_slope=pricing_factor*(1-variable_commission-gross_collection_factor)
-    # Stopaj yalnız hakediş ve mahsup gösterimine etki eder, kâr hedefine değil.
+    stopaj_factor=sales_factor*Decimal("0.01") if withholding else Decimal(0)
+    effective_slope=pricing_factor*(1-variable_commission-gross_collection_factor)-stopaj_factor
+    # Fiyatlandırma hedefi de en son ayrı stopaj kesintisini içerir.
     if goal_margin is not None:
         effective_slope-=sales_factor*goal_margin/100
     if effective_slope<=0:
@@ -2707,7 +2710,7 @@ def hb_profit_target(cost,common,bands,goal_unit=None,goal_margin=None):
             continue
         # Sabit, HB tarafından ödenen indirim komisyon/gross geliri düşürmez.
         # Müşterinin ödediği tutar üzerinden hesaplanan tahsilat bedelini azaltır.
-        discount_benefit=gross_collection_factor*discount*pricing_factor
+        discount_benefit=(gross_collection_factor*pricing_factor+stopaj_factor)*discount
         denom=qty*effective_slope
         ideal=(fixed*pricing_factor+goal-discount_benefit)/denom
         # Kuruş yuvarlama sapmaları için düşük tahminden başlayıp gerçek formülü denetle.
@@ -2765,6 +2768,8 @@ def hb_profit_details(result,product_vat,withholding):
             ("Masraflar sonrası kazanç (KDV dahil)",result["pricing_gross"],False),
             ("KDV hariç varsayımsal kazanç (÷ 1,20)",result["pricing_base"],False),
             ("Tahmini gelir vergisi karşılığı (%25)",-result["pricing_tax"],False),
+            ("Gelir vergisinden sonra kalan",result["pricing_after_tax"],False),
+            ("HB stopajı (%1)" if withholding else "HB stopajı (kapalı)",-result["stopaj"],False),
             ("Fiyatlandırma için tahmini net kazanç",result["conservative"],True),
         ])
         st.caption("Tüm ürünlerde sabit %20 KDV ayırma varsayımı kullanılır. Bu yaklaşık fiyatlandırma hesabıdır; gerçek vergi matrahı değildir.")
@@ -2777,12 +2782,9 @@ def hb_profit_details(result,product_vat,withholding):
     with st.expander("Hepsiburada hakediş bilgisi",expanded=False):
         show_rows([
             ("HB'nin kestiği stopaj (%1)" if withholding else "HB stopajı (kapalı)",result["stopaj"],False),
-            ("Stopaj sonrası kalan varsayımsal vergi karşılığı",result["hb_tax_remaining"],False),
             ("Tahmini HB hakedişi (stopaj düşülmüş)",result["hb_hakediş"],True),
         ])
-        if result["hb_tax_credit"]>0:
-            st.caption(f"Tahmini vergi karşılığını aşan stopaj: {purchase_money(result['hb_tax_credit'])}. Dönemsel mahsup/iade şartlarına tabidir; anında nakit gelir değildir.")
-        st.caption("Stopaj hakedişten düşülmüştür; fiyatlandırma hesabından ikinci kez düşülmez. Bu vergi karşılığı varsayımsaldır; HB indirim desteğinin KDV'si ürün oranında varsayılmıştır.")
+        st.caption("Hakediş hesabında stopaj bir kez kesilir. Fiyatlandırmada ise tam varsayımsal vergi karşılığına ek olarak stopaj ayrı ihtiyat payı olarak düşülür; bu kesin muhasebe kârı değildir.")
 
 
 def hb_profit_page(item,cost,product_vat):
@@ -2841,8 +2843,8 @@ def hb_profit_page(item,cost,product_vat):
     with st.expander("Diğer ayarlar",expanded=False):
         qty=st.number_input("Sipariş adedi",min_value=1,max_value=100000,value=1,step=1,key=key+"_qty")
         other_text=st.text_input("Diğer giderler (KDV dahil TL)",value="0",key=key+"_other")
-        stopaj=st.checkbox("HB hakedişine %1 stopaj kesintisi dahil et",value=True,key=key+"_stopaj")
-        st.caption("Stopaj net kârdan ikinci kez düşülmez.")
+        stopaj=st.checkbox("HB %1 stopaj kesintisini dahil et",value=True,key=key+"_stopaj")
+        st.caption("Stopaj, fiyatlandırmada gelir vergisinden sonra ayrıca düşülür.")
         commission_excluded=st.checkbox("Girilen komisyon yüzdesi KDV hariç",value=True,key=key+"_comm_excl") if mode=="Yüzde (%)" else False
         commission_vat_text=st.text_input("Komisyon KDV (%)",value="20",key=key+"_comm_vat")
         a,b,c=st.columns(3)
@@ -2891,6 +2893,8 @@ def hb_profit_page(item,cost,product_vat):
                 st.metric("Masraflar sonrası kazanç (KDV dahil)",purchase_money(remaining))
                 st.write("KDV hariç varsayımsal kazanç (÷ 1,20):",purchase_money(result["pricing_base"]))
                 st.write("Tahmini gelir vergisi karşılığı (%25):",purchase_money(result["pricing_tax"]))
+                st.write("Gelir vergisinden sonra kalan:",purchase_money(result["pricing_after_tax"]))
+                st.write("HB stopajı (%1)" if stopaj else "HB stopajı (kapalı)",purchase_money(-result["stopaj"]))
                 st.metric("Fiyatlandırma için tahmini net kazanç",purchase_money(result["conservative"]))
                 if result["vat_difference"]<0:
                     st.caption("Tahmini indirilecek KDV fazlası (kazanca eklenmez): "+purchase_money(-result["vat_difference"]))
@@ -2899,8 +2903,8 @@ def hb_profit_page(item,cost,product_vat):
                 st.caption("Sabit %20 KDV ve %25 gelir vergisi varsayımı; gerçek muhasebe kârı değildir.")
                 if qty>1:
                     st.write("Ürün başına KDV dahil kazanç:",purchase_money(remaining/qty))
-                if remaining<0:
-                    st.error("Bu satışta KDV dahil masraflar satış gelirini aşıyor.")
+                if result["conservative"]<0:
+                    st.error("Bu fiyatlandırma hesabında tahmini zarar var.")
                 hb_profit_details(result,product_vat,stopaj)
             except ValueError as exc:
                 st.error(str(exc))
@@ -2926,7 +2930,7 @@ def hb_profit_page(item,cost,product_vat):
                     hb_profit_details(result,product_vat,stopaj)
             except ValueError as exc:
                 st.error(str(exc))
-    st.caption("Fiyatlandırma tahmini: KDV dahil masraf sonrası kazanç ÷ 1,20; pozitif kalan üzerinden %25 vergi karşılığı. Ürün ve masrafların gerçek KDV oranlarından hesaplanan KDV bilgisi kazanca katılmaz. HB stopajı hakedişte kesilir, ikinci kez düşülmez. Bu yöntem gerçek vergi matrahı veya kesin muhasebe kârı değildir. Alış, satış veya stok kayıtları değişmez.")
+    st.caption("Fiyatlandırma tahmini: KDV dahil masraf sonrası kazanç ÷ 1,20; pozitif kalan üzerinden %25 vergi karşılığı; en son müşterinin KDV hariç ödemesinden %1 stopaj. KDV bilgisi kazanca katılmaz. Stopaj, bu ihtiyatlı hesapta ayrıca ayrılır; kesin muhasebe kârı değildir. Alış, satış veya stok kayıtları değişmez.")
 
 
 def profit_page(rows):
