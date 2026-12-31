@@ -4383,8 +4383,153 @@ def hb_live_match(barcodes, merchant_sku, index):
     return "Eşleşme yok",None
 
 
+# 31.12.2026 — Zühal'in Excel'de açıkça ONAY verdiği 74 kayıt.
+# (satıcı SKU, merkez SKU, merkez barkodu, Excel'de satışta, merkez birim adedi)
+# Bu liste yalnızca okuma/karşılaştırma içindir; veri tabanı ve pazaryeri yazımı yoktur.
+HB_APPROVED_STATUS = "Onaylı eşleşme"
+HB_APPROVED_MERCHANT_HASH = '8fa2ddf60388711704a9bb9b4849bb1c33ae611497931448a4ccd3c00d200a55'
+HB_APPROVED_MAP = {'HBCV000001F267': ('START 2 YEDEK', 'KD-0860', '7702018578221', False, 1),
+ 'HBCV000001F26J': ('FUSıON START 8LI', 'KD-0863', '7702018578283', False, 1),
+ 'HBCV00000OZLN7': ('4578', 'KD-0893', '8006540845950', False, 1),
+ 'HBCV00000OZLYK': ('CROSS 4 LÜ', 'KD-0895', '8006540846063', False, 1),
+ 'HBCV00000OZLZ1': ('CORSSYEDEKTEK', 'KD-0894', '8006540846018', True, 1),
+ 'HBCV00000OZLZ8': ('FLOSS 2 LI', 'KD-0892', '8006540845851', False, 1),
+ 'HBCV00000TIIX5': ('START 10', 'KD-1026', '8700216392389', False, 1),
+ 'HBCV000014N05S': ('STAR WARS', 'KD-0817', '4210201387374', False, 1),
+ 'HBCV00001GM9J3': ('BAMBU BEYAZ', 'KD-0724', '3014260107277', False, 1),
+ 'HBCV00001GM9J5': ('BAMBU SİYAH', 'KD-0723', '3014260107246', False, 1),
+ 'HBCV00001OJ6FQ': ('PRİMA ISLAK MENDİL', 'KD-0882', '8006540478158', False, 1),
+ 'HBCV00001PL50X': ('ELIDOR TURUNCU', 'KD-0927', '8683130022559', False, 1),
+ 'HBCV00001T77FE': ('DURACELL TURBO MAX 6+2 DURALOCK', 'KD-0833', '5000394150393', True, 1),
+ 'HBCV000029S57J': ('NIGHTPANTHER', 'KD-1061', '8700216946414', False, 1),
+ 'HBCV000029S57M': ('BEARGLOVE', 'KD-1065', '8700216986502', False, 1),
+ 'HBCV00002LN3IG': ('PRO 103 BLACK', 'KD-0821', '4210201427087', False, 1),
+ 'HBCV00002T9XCM': ('MAKINE TEMIZLEYICI', 'KD-0883', '8006540646243', True, 1),
+ 'HBCV000031WKHI': ('MAVİ 25 NO', 'KD-0900', '8421225306579', True, 1),
+ 'HBCV000035ZMRH': ('8421225306555-23', 'KD-0899', '8421225306555', True, 1),
+ 'HBCV00003VNI9L': ('8720181153617', 'KD-1070', '8720181153617', True, 1),
+ 'HBCV000053P0ZK': ('DK DENT', 'KD-0992', '8697916018964', False, 1),
+ 'HBCV00005Q2N7J': ('3 D WHITE 2LI', 'KD-0891', '8006540845721', False, 1),
+ 'HBCV00006DOIF7': ('PROGLIDE STAND', 'KD-1023', '8700216357227', False, 1),
+ 'HBCV00006DOJLL': ('TURUNCU', 'KD-1022', '8700216356794', False, 1),
+ 'HBCV00006XT5ER': ('250', 'KD-0955', '8684350167082', False, 1),
+ 'HBCV00007HX6O0': ('60Lı GÜNLÜD PED', 'KD-0794', '4015400336709', False, 1),
+ 'HBCV000081TJ05': ('8700216639484', 'KD-1046', '8700216639484', True, 1),
+ 'HBCV0000954WS7': ('D103 STARTER', 'KD-1020', '8700216348973', False, 1),
+ 'HBCV0000AXUBQZ': ('BUKALEMUN', 'KD-1052', '8700216820400', False, 1),
+ 'HBCV0000D6DKWU': ('8006530101271', 'KD-0878', '8006530101271', False, 1),
+ 'HBCV0000ITYLNF': ('8681291341410', 'KD-0916', '8681291341410', True, 1),
+ 'HBV000001D1MC': ('GILLETTE FUSıON YEDEK 8 LI', 'KD-0869', '7702018867059', False, 1),
+ 'HBV0000039EW9': ('HBV0000039EW9', 'KD-0988', '8697404774723', False, 1),
+ 'HBV000003MOCR': ('KUMRAL RENK', 'KD-0748', '3600523193363', True, 1),
+ 'HBV000003MOCV': ('SIYAH', 'KD-0746', '3600523193332', True, 1),
+ 'HBV000003MOEH': ('REXONA CLINICAL PRO', 'KD-0971', '8690637811593', False, 1),
+ 'HBV0000047BMD': ('SARı 4 LÜ YDEK', 'KD-0849', '7702018412488', False, 1),
+ 'HBV00000AJ467': ('CLINICAL ERKEK', 'KD-0970', '8690637811470', False, 1),
+ 'HBV00000AKS4Y': ('ALTıN KAHVERENGI', 'KD-0749', '3600523388158', False, 1),
+ 'HBV00000IGM43': ('MAKYAJ TEMIZLEME SUYU', 'KD-0733', '3574661450933', False, 1),
+ 'HBV00000KHUGK': ('ORAL B ıNC', 'KD-0804', '4210201220718', False, 1),
+ 'HBV00000LNBBU': ('7702018462513', 'KD-0852', '7702018462513', False, 1),
+ 'HBV00000LNBC1': ('HBV00000LNBC1', 'KD-0853', '7702018462544', False, 1),
+ 'HBV00000MKGL2': ('VENUS OLAY SARı KUTU', 'KD-0854', '7702018469765', True, 1),
+ 'HBV00000MYS2L': ('SKİNQUARDSENDİTİVETEKLİYEDEK', 'KD-0858', '7702018518128', False, 1),
+ 'HBV00000Q1J3C': ('MAVI KUTU', 'KD-0822', '4210201434962', False, 1),
+ 'HBV00000QXBH7': ('OLD SPİCEWHİTEWATER', 'KD-1062', '8700216946438', False, 1),
+ 'HBV00000QXBH9': ('WOLFTHORN', 'KD-1060', '8700216946377', False, 1),
+ 'HBV00000WCJ9Q': ('PIXAR KUTULU', 'KD-0805', '4210201314639', False, 1),
+ 'HBV00000WLZV2': ('PROMİNE 2 Lİ MACUN', 'KD-0906', '8681291001451', False, 1),
+ 'HBV00000YKC6M': ('8001090999191', 'KD-0877', '8006530030465', False, 1),
+ 'HBV00000ZJAXR': ('LOREAL REVITALIFT TÜP', 'KD-0750', '3600523834365', False, 1),
+ 'HBV000018XAN5': ('SENSOR 8 YEDEK', 'KD-1054', '8700216873727', True, 1),
+ 'HBV000019MB93': ('SENSOR YEDEKLİ', 'KD-1053', '8700216873284', False, 1),
+ 'SGCOSME39413': ('8700216878333', 'KD-1055', '8700216878333', False, 1),
+ 'SGEI11965': ('FUSION54LÜYEDEK', 'KD-0867', '7702018866984', False, 1),
+ 'SGEZ9102191': ('NIVEA KREM', 'KD-0760', '4005900008862', False, 1),
+ 'SGGIL020706': ('GILLETTE MACH 3 MAKINE 3 LÜ', 'KD-0838', '7702018020676', False, 1),
+ 'SGGIL13284676': ('GILLETTE TURBA MAX YEDEK 4 LÜ', 'KD-0728', '3014260331306', False, 1),
+ 'SGGIL243531': ('GILLETTE YEDEK TıRAŞ BıCAGı 4 LÜ', 'KD-0726', '3014260243531', False, 1),
+ 'SGGIL243548': ('MACK 3 8 LI YEDEK', 'KD-1004', '8700216066556', False, 1),
+ 'SGGIL301744': ('PROGLIDE POWER OZEL SERI', 'KD-0846', '7702018301744', False, 1),
+ 'SGGIL37155': ('BLUE3MAKINE', 'KD-0839', '7702018037155', False, 1),
+ 'SGGIL5514': ('FUSıON PROGLIDE 4 YEDEK', 'KD-0842', '7702018085514', False, 1),
+ 'SGGIL5927': ('FUSıON PROGLıDE POWER 2 LI', 'KD-0844', '7702018085927', False, 1),
+ 'SGGIL75048933': ('FUSION52LİYEDEK', 'KD-0868', '7702018867011', False, 1),
+ 'SGGIL8084906': ('7702018084906', 'KD-0841', '7702018084906', False, 1),
+ 'SGGIL886166': ('VENUS BREEZE + 2 YEDEK', 'KD-0847', '7702018334919', False, 1),
+ 'SGGIL886364': ('GILLETTE VENUS 4 LÜ', 'KD-0870', '7702018886364', False, 1),
+ 'SGGIL90656': ('GILETTE FUSıON FLEXBALL MAKINE VE YEDEK', 'KD-0848', '7702018390816', False, 1),
+ 'SGGIL983483': ('COOL KULLAN AT', 'KD-0850', '7702018457281', False, 1),
+ 'SGOB782849': ('3014260782849', 'KD-0729', '3014260782849', False, 1),
+ 'SGSER211236': ('SENSODYN 75 M', 'KD-0907', '8681291001727', False, 1),
+ 'SGSTKM73386': ('STYLER MAKINE', 'KD-0845', '7702018273386', False, 1)}
+
+
+def hb_live_approved_map():
+    # Aynı Excel onayları başka mağazanın hesabına uygulanmaz.
+    merchant, _, _ = hb_live_config()
+    return HB_APPROVED_MAP if hashlib.sha256(merchant.casefold().encode()).hexdigest()==HB_APPROVED_MERCHANT_HASH else {}
+
+
+def hb_approved_center(spec,index):
+    seller,sku,barcode,was_active,units=spec
+    codes,skus=index
+    hits=skus.get(sku,[])
+    bc_hits=codes.get(barcode,[])
+    if len(hits)!=1 or len(bc_hits)!=1 or text(hits[0].get("barcode"))!=barcode or text(bc_hits[0].get("sku"))!=sku:
+        return None
+    return hits[0]
+
+
+def hb_approved_match(hb_sku,seller,barcodes,index,approved):
+    spec=approved.get(text(hb_sku))
+    if spec is None:
+        return None
+    expected_seller,sku,barcode,was_active,units=spec
+    if not expected_seller or text(seller)!=expected_seller:
+        return "Onaylı ilan satış kodu değişmiş / eksik",None,None
+    row=hb_approved_center(spec,index)
+    if row is None:
+        return "Onaylı merkez SKU veya barkod değişmiş / eksik",None,None
+    if barcodes and (barcode not in barcodes or any(
+            any(text(r.get("sku"))!=sku for r in index[0].get(b,[])) for b in barcodes)):
+        return "Onaylı barkod ile API barkodu çelişiyor",None,None
+    return HB_APPROVED_STATUS,row,units
+
+
+def hb_approved_panel(rows):
+    approved=hb_live_approved_map()
+    st.markdown("### Onaylı ürün eşleştirmeleri")
+    if not approved:
+        st.warning("Bu mağaza için onaylı Excel eşleştirmesi bulunmuyor. Diğer mağazadaki eşleştirmeler uygulanmaz.")
+        return
+    index=hb_live_match_index(rows)
+    records=[]
+    for hb, spec in approved.items():
+        seller,sku,barcode,was_active,units=spec
+        row=hb_approved_center(spec,index)
+        records.append({"Excel durum bilgisi":"Satışta" if was_active else "Satışa kapalı",
+            "HB SKU":hb,"Satıcı SKU":seller,"İç SKU":sku,"Barkod":barcode,
+            "Merkez ürün adı":row.get("name") if row else None,
+            "Güncel merkez stok":row.get("stock") if row else None,
+            "1 satışta merkez adet":units,
+            "Kontrol":"Merkez stok 0 — kontrol et" if row and hb_bulk_numeric(row.get("stock"),True)==0
+                        else "Merkez kaydı doğrulandı" if row else "Merkez SKU/barkod kontrolü gerekli"})
+    records.sort(key=lambda x:(x["Excel durum bilgisi"]!="Satışta",x["Kontrol"]!="Merkez stok 0 — kontrol et",text(x["Merkez ürün adı"])))
+    a,b,c=st.columns(3)
+    a.metric("Onaylı ilan",len(records))
+    b.metric("Excel'de satışta",sum(x["Excel durum bilgisi"]=="Satışta" for x in records))
+    c.metric("Merkez kaydı doğrulanan",sum(x["Kontrol"]!="Merkez SKU/barkod kontrolü gerekli" for x in records))
+    st.caption("Satışta/kapalı bilgisi 31.12.2026 Excel'inden gelir; canlı ilan durumu için envanteri sorgula. Kapalı ilanlar açılmaz. Stoklar ya da fiyatlar değişmez.")
+    showing=st.radio("İlanları göster",["Excel'de satışta","Tüm onaylı ilanlar","Excel'de satışa kapalı"],horizontal=True,key="hb_approved_filter")
+    visible=[x for x in records if showing=="Tüm onaylı ilanlar" or (showing=="Excel'de satışta" and x["Excel durum bilgisi"]=="Satışta") or (showing=="Excel'de satışa kapalı" and x["Excel durum bilgisi"]=="Satışa kapalı")]
+    st.dataframe(pd.DataFrame(visible),hide_index=True,use_container_width=True)
+    st.caption("Bu ilk onaylı listenin değiştirilmesi yeni bir onay gerektirir. Onaysız ilanlar otomatik bağlanmaz.")
+    st.warning("Otomatik stok eşitleme ve siparişten stok düşme kapalıdır.")
+
+
 def hb_live_records(items,kind,rows):
     index=hb_live_match_index(rows)
+    approved=hb_live_approved_map()
     output=[]
     for item in items:
         if kind=="orders":
@@ -4397,9 +4542,15 @@ def hb_live_records(items,kind,rows):
                 raise ValueError("Canlı API satırı beklenen biçimde değil.")
             seller=hb_test_scalar(line,"merchantSku","sellerSku")
             barcodes=hb_live_barcodes(line)
-            state,match=hb_live_match(barcodes,seller,index)
+            hb_sku=hb_test_scalar(line,"hepsiburadaSku","hbSku","sku")
+            confirmed=hb_approved_match(hb_sku,seller,barcodes,index,approved)
+            units=None
+            if confirmed is not None:
+                state,match,units=confirmed
+            else:
+                state,match=hb_live_match(barcodes,seller,index)
             entry={
-                "HB SKU":hb_test_scalar(line,"hepsiburadaSku","hbSku","sku"),
+                "HB SKU":hb_sku,
                 "Satıcı SKU":seller,
                 "Barkod":", ".join(barcodes) if barcodes else None,
                 "Ürün adı":hb_test_scalar(line,"productName","name","title"),
@@ -4415,7 +4566,11 @@ def hb_live_records(items,kind,rows):
                               "Durum":hb_test_scalar(line,"isSalable","salable","status")})
             entry.update({"Merkez eşleşme":state,
                           "İç SKU":match.get("sku") if match else None,
-                          "Merkez stok (önizleme)":match.get("stock") if match else None})
+                          "Merkez stok (önizleme)":match.get("stock") if match else None,
+                          "1 satışta merkez adet":units})
+            if kind=="orders":
+                qty=hb_bulk_numeric(entry.get("Adet"),True)
+                entry["Merkez adet karşılığı (önizleme)"]=qty*units if qty is not None and units is not None else None
             output.append(entry)
     # Only allowlisted product/order fields; no customer names, addresses, phones or raw responses.
     return output
@@ -4457,7 +4612,7 @@ def hb_bulk_comparison(items,rows):
         r["Merkez HB fiyatı (TL)"]=row.get("hepsiburada") if row else None
         r["Stok farkı (HB - merkez)"]=None
         r["Fiyat farkı (HB - merkez TL)"]=None
-        if row and r["Merkez eşleşme"]=="Barkod eşleşti":
+        if row and r["Merkez eşleşme"]==HB_APPROVED_STATUS:
             hb_stock=hb_bulk_numeric(r.get("HB stoku"),True)
             center_stock=hb_bulk_numeric(row.get("stock"),True)
             if hb_stock is not None and center_stock is not None:
@@ -4562,7 +4717,7 @@ def hb_bulk_excel(report):
         {"Bilgi":"API toplam kayıt","Değer":report["total"] if report["total"] is not None else "Belirtilmedi"},
         {"Bilgi":"Okunan kayıt","Değer":len(report["records"])},
         {"Bilgi":"Türkiye saati","Değer":report["fetched_at"]},
-        {"Bilgi":"Not","Değer":"Salt okunur karşılaştırma. SKU adayları doğrulanmadı; stok veya fiyat değiştirilmedi."},
+        {"Bilgi":"Not","Değer":"Salt okunur karşılaştırma. Yalnız onaylı eşleşmeler için fark hesaplandı; stok veya fiyat değiştirilmedi."},
     ])
     with pd.ExcelWriter(out,engine="openpyxl") as writer:
         source.to_excel(writer,sheet_name="HB_Karsilastirma",index=False)
@@ -4581,7 +4736,7 @@ def hb_bulk_excel(report):
 def hb_live_bulk_panel(rows):
     st.markdown("### Tüm Hepsiburada envanteri")
     st.caption("Aktif ve pasif listelemeler, API'nin döndürdüğü kapsamda sayfa sayfa okunur. Ürünler merkez depoya eklenmez, stok veya fiyat değişmez.")
-    result_key="hb_live_bulk_report"
+    result_key="hb_live_bulk_report_v2"
     if st.button("Tüm ürünleri getir ve karşılaştır",type="primary",key="hb_live_bulk_run"):
         st.session_state.pop(result_key,None)
         progress_bar=st.progress(0,text="Hepsiburada envanteri okunuyor...")
@@ -4605,32 +4760,33 @@ def hb_live_bulk_panel(rows):
     a,b,c,d=st.columns(4)
     a.metric("Okunan listeleme",len(records))
     b.metric("API toplam kayıt",saved["total"] if saved["total"] is not None else "Belirtilmedi")
-    matched=sum(r["Merkez eşleşme"]=="Barkod eşleşti" for r in records)
-    candidates=sum(r["Merkez eşleşme"]=="Satıcı SKU ile aday (doğrulanmalı)" for r in records)
-    c.metric("Barkod eşleşmesi",matched)
-    d.metric("SKU adayı",candidates)
+    matched=sum(r["Merkez eşleşme"]==HB_APPROVED_STATUS for r in records)
+    candidates=sum(r["Merkez eşleşme"] in ("Barkod eşleşti","Satıcı SKU ile aday (doğrulanmalı)") for r in records)
+    c.metric("Onaylı eşleşme",matched)
+    d.metric("Onaysız aday",candidates)
     st.caption(f"Diğer/eşleşmeyen: {len(records)-matched-candidates} · {saved['pages']} sayfa · {saved['fetched_at']} (Türkiye saati).")
     if not records:
         return
-    st.caption("Farklar yalnız birebir barkod eşleşmelerinde hesaplanır; pozitif fark Hepsiburada'da daha yüksek değer anlamına gelir. SKU adaylarında önce ürün ve paket adedini doğrula.")
+    st.caption("Farklar yalnız onaylı eşleşmelerde hesaplanır; pozitif fark Hepsiburada'da daha yüksek değer anlamına gelir. Onaysız adaylar bağlanmaz.")
     st.download_button("Tüm karşılaştırmayı Excel indir",data=hb_bulk_excel(saved),
                        file_name="hepsiburada_karsilastirma"+("_kismi" if not saved["complete"] else "")+".xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",key="hb_live_bulk_excel")
-    mode=st.selectbox("Göster",["Tümü","Barkod eşleşenler","SKU adayları","Diğer / eşleşmeyenler","Stok farkı olanlar","Fiyat farkı olanlar"],key="hb_live_bulk_filter")
+    mode=st.selectbox("Göster",["Tümü","Onaylı eşleşmeler","Onaysız barkod adayları","SKU adayları","Diğer / eşleşmeyenler","Stok farkı olanlar","Fiyat farkı olanlar"],key="hb_live_bulk_filter_v2")
     query=st.text_input("Ürün adı, barkod veya SKU ara",key="hb_live_bulk_search").strip().casefold()
     visible=[]
     for r in records:
         category=r["Merkez eşleşme"]
-        if mode=="Barkod eşleşenler" and category!="Barkod eşleşti":continue
+        if mode=="Onaylı eşleşmeler" and category!=HB_APPROVED_STATUS:continue
+        if mode=="Onaysız barkod adayları" and category!="Barkod eşleşti":continue
         if mode=="SKU adayları" and category!="Satıcı SKU ile aday (doğrulanmalı)":continue
-        if mode=="Diğer / eşleşmeyenler" and category in ("Barkod eşleşti","Satıcı SKU ile aday (doğrulanmalı)"):continue
+        if mode=="Diğer / eşleşmeyenler" and category in (HB_APPROVED_STATUS,"Barkod eşleşti","Satıcı SKU ile aday (doğrulanmalı)"):continue
         if mode=="Stok farkı olanlar" and r["Stok farkı (HB - merkez)"] in (None,0):continue
         if mode=="Fiyat farkı olanlar" and r["Fiyat farkı (HB - merkez TL)"] in (None,0):continue
         if query and not any(query in text(r.get(k)).casefold() for k in ("HB SKU","Satıcı SKU","Barkod","Ürün adı","Merkez ürün adı","İç SKU")):continue
         visible.append(r)
     st.caption(f"Gösterilen: {len(visible)} kayıt")
     st.dataframe(pd.DataFrame(visible),hide_index=True,use_container_width=True)
-    st.caption("Bu rapor anlık bir senkronizasyon değildir: sayfalar sırayla okunur. Hiçbir ürün, eşleme, stok veya fiyat kaydedilmez.")
+    st.caption("Bu rapor anlık bir senkronizasyon değildir: sayfalar sırayla okunur. Onay listesi uygulamada kayıtlıdır; sorgu hiçbir ürün, stok veya fiyatı değiştirmez.")
 
 
 def hepsiburada_live_page(rows):
@@ -4642,7 +4798,10 @@ def hepsiburada_live_page(rows):
         st.warning(str(exc))
         return
     st.caption("Canlı bağlantı bilgileri tanımlı. Entegratör yetkisi yalnız sorguyla doğrulanır; anahtarlar gösterilmez.")
-    mode=st.radio("İşlem",["Canlı envanteri listele","Tüm ürünleri listele","Paketlenecek siparişleri listele"],horizontal=True,key="hb_live_mode")
+    mode=st.radio("İşlem",["Onaylı eşleştirmeler","Canlı envanteri listele","Tüm ürünleri listele","Paketlenecek siparişleri listele"],horizontal=True,key="hb_live_mode_v2")
+    if mode=="Onaylı eşleştirmeler":
+        hb_approved_panel(rows)
+        return
     if mode=="Tüm ürünleri listele":
         hb_live_bulk_panel(rows)
         return
@@ -4652,7 +4811,7 @@ def hepsiburada_live_page(rows):
     limit=b.selectbox("Bir sayfadaki kayıt sayısı",[10,20,50],index=1,key="hb_live_limit_"+kind)
     st.caption("Yalnızca seçilen sayfa okunur. "+("Ödemesi tamamlanmış, paketlenecek kalemler; geçmiş tüm siparişler değil." if kind=="orders" else "Barkod veya satıcı SKU üzerinden merkez depo karşılaştırması yapılır."))
     signature=(kind,int(offset),int(limit))
-    result_key="hb_live_read_result_"+kind
+    result_key="hb_live_read_result_v2_"+kind
     if st.button("Canlı bağlantıyı test et ve listele",type="primary",key="hb_live_fetch_"+kind):
         st.session_state.pop(result_key,None)
         with st.spinner("Hepsiburada canlı hesabı okunuyor..."):
@@ -4676,11 +4835,11 @@ def hepsiburada_live_page(rows):
     st.caption("Son sorgu: "+saved["fetched_at"]+" · Türkiye saati")
     records=saved["records"]
     if records:
-        matches=sum(r["Merkez eşleşme"]=="Barkod eşleşti" for r in records)
-        candidates=sum(r["Merkez eşleşme"]=="Satıcı SKU ile aday (doğrulanmalı)" for r in records)
-        st.caption(f"Barkod eşleşmesi: {matches} · SKU adayı: {candidates} · Diğer: {len(records)-matches-candidates}. Bunlar yalnızca önizleme; eşlemeler kaydedilmez.")
-        unmatched=st.checkbox("Sadece barkodu kesin eşleşmeyenleri göster",key="hb_live_unmatched_"+kind)
-        visible=[r for r in records if not unmatched or r["Merkez eşleşme"]!="Barkod eşleşti"]
+        matches=sum(r["Merkez eşleşme"]==HB_APPROVED_STATUS for r in records)
+        candidates=sum(r["Merkez eşleşme"] in ("Barkod eşleşti","Satıcı SKU ile aday (doğrulanmalı)") for r in records)
+        st.caption(f"Onaylı eşleşme: {matches} · Onaysız aday: {candidates} · Diğer: {len(records)-matches-candidates}. Bu sonuçlar yalnızca önizlemedir.")
+        unmatched=st.checkbox("Sadece onaylı eşleşmesi olmayanları göster",key="hb_live_unmatched_v2_"+kind)
+        visible=[r for r in records if not unmatched or r["Merkez eşleşme"]!=HB_APPROVED_STATUS]
         st.dataframe(pd.DataFrame(visible),hide_index=True,use_container_width=True)
     else:
         st.info("Bu sayfada kayıt bulunamadı.")
