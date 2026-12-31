@@ -6002,6 +6002,302 @@ def retail_page(rows):
     st.caption("Fiyat sorgulama stoku düşürmez, faturaya veya pazaryeri fiyatlarına yazmaz.")
 
 
+# Finance is separate from any stock or listing operation. GET only, fixed HTTPS host.
+HB_FINANCE_URL="https://mpfinance-external.hepsiburada.com/transactions/merchantid/"
+HB_FINANCE_MODES={
+    "paid":("PaymentDate","Paid","HB tarafından ödenmiş (ödeme tarihi)"),
+    "pending":("DueDate","WillBePaid","Bekleyen hakediş (vade tarihi)"),
+    "records":("RecordDate",None,"Ayın gelir/gider kayıtları (kayıt tarihi)"),
+}
+HB_FINANCE_GROUPS={
+    "payment":"Satış tutarı",
+    "return":"İade",
+    "commission":"Komisyon",
+    "commissionrefund":"Komisyon",
+    "commissioninvoicerefund":"Komisyon",
+    "commissioncorrection":"Komisyon",
+    "shipmentcostsharingexpense":"Kargo",
+    "shipmentcostsharingincome":"Kargo",
+    "processingfeeexpense":"Hizmet ve işlem bedeli",
+    "processingfeeexpenserefund":"Hizmet ve işlem bedeli",
+    "deliveryprocessingfee":"Hizmet ve işlem bedeli",
+    "deliveryprocessingfeerefund":"Hizmet ve işlem bedeli",
+}
+
+
+def hb_finance_get(mode,start,end,offset,limit=100):
+    if mode not in HB_FINANCE_MODES or type(start) is not date or type(end) is not date or start>end or (end-start).days>30 or start.month!=end.month or start.year!=end.year:
+        raise ValueError("Geçerli bir aylık tarih aralığı seç.")
+    if type(offset) is not int or not 0<=offset<=10000 or type(limit) is not int or not 1<=limit<=100:
+        raise ValueError("Muhasebe sayfalaması geçersiz.")
+    merchant,secret,agent=hb_live_config()
+    kind,status,_=HB_FINANCE_MODES[mode]
+    query={kind+"Start":start.isoformat(),kind+"End":end.isoformat(),"Offset":offset,"Limit":limit}
+    if status:
+        query["Status"]=status
+    auth=base64.b64encode((merchant+":"+secret).encode("utf-8")).decode("ascii")
+    req=Request(HB_FINANCE_URL+merchant+"?"+urlencode(query),method="GET",
+                headers={"Authorization":"Basic "+auth,"User-Agent":agent,"Accept":"application/json"})
+    try:
+        with build_opener(NoRedirect()).open(req,timeout=25) as response:
+            if response.status!=200:
+                raise ValueError("Muhasebe servisi beklenen HTTP 200 yanıtını vermedi.")
+            raw=response.read(8*1024*1024+1)
+        if len(raw)>8*1024*1024:
+            raise ValueError("Muhasebe yanıtı çok büyük.")
+        return json.loads(raw,parse_float=Decimal)
+    except HTTPError as exc:
+        code=int(exc.code); exc.close()
+        msg={400:"Tarih veya sorgu biçimi kabul edilmedi.",401:"Muhasebe servisi için kimlik doğrulanamadı; HB desteğinden muhasebe yetkisini kontrol et.",
+             403:"Muhasebe servisi okuma yetkisi yok veya henüz aktif değil.",404:"Muhasebe servisi veya kayıt yolu bulunamadı.",
+             409:"Para birimi veya muhasebe kayıtları çakışıyor.",429:"Sorgu sınırı aşıldı, biraz bekle."}.get(code,"Muhasebe servisi yanıt vermedi.")
+        raise ValueError(f"HTTP {code}: {msg}") from None
+    except (URLError,TimeoutError,OSError):
+        raise ValueError("Muhasebe servisine ulaşılamadı.") from None
+    except (json.JSONDecodeError,UnicodeDecodeError):
+        raise ValueError("Muhasebe servisi geçerli JSON döndürmedi.") from None
+
+
+def hb_finance_extract(payload):
+    # Never interpret an unfamiliar response as an empty ledger.
+    totals=[]
+    obj=payload
+    for _ in range(4):
+        if isinstance(obj,list):
+            if not all(isinstance(v,dict) for v in obj):
+                raise ValueError("Muhasebe kayıt biçimi tanınmadı.")
+            if totals and len(set(totals))!=1:
+                raise ValueError("API toplam kayıt sayısı tutarsız.")
+            return obj,totals[0] if totals else None
+        if not isinstance(obj,dict):
+            break
+        m={str(k).casefold():v for k,v in obj.items()}
+        if (m.get("success") is False or m.get("issuccess") is False or m.get("error") not in (None,"",False,[],{}) or m.get("errors") not in (None,"",False,[],{})):
+            raise ValueError("Muhasebe servisi hata bildirdi.")
+        for key in ("totalcount","totalelements","totalrecords","totalitemcount","total"):
+            if key in m and m[key] is not None:
+                val=m[key]
+                if isinstance(val,bool) or not re.fullmatch(r"\d+",str(val)):
+                    raise ValueError("API toplam kayıt sayısı geçersiz.")
+                totals.append(int(val))
+        candidates=[m[k] for k in ("transactions","items","records","results","rows","data","result") if k in m and isinstance(m[k],(list,dict))]
+        if len(candidates)!=1:
+            break
+        obj=candidates[0]
+    raise ValueError("Muhasebe API liste biçimi henüz doğrulanamadı. Toplam hesaplanmadı.")
+
+
+def hb_finance_decimal(value):
+    if value is None or isinstance(value,bool):
+        raise ValueError("Finans tutarı eksik.")
+    try:
+        d=Decimal(str(value))
+    except (InvalidOperation,ValueError):
+        raise ValueError("Finans tutarı geçersiz.") from None
+    if not d.is_finite() or abs(d)>Decimal("999999999999.99"):
+        raise ValueError("Finans tutarı geçersiz.")
+    cents=d.quantize(Decimal("0.01"),rounding=ROUND_HALF_UP)
+    if cents!=d:
+        raise ValueError("Kuruştan daha hassas finans tutarı geldi; toplama kuralı doğrulanmalı.")
+    return cents
+
+
+def hb_finance_bool(value):
+    if type(value) is bool:
+        return value
+    if isinstance(value,str) and value.strip().casefold() in ("true","false"):
+        return value.strip().casefold()=="true"
+    raise ValueError("Finans kaydının gelir/gider yönü doğrulanamadı.")
+
+
+def hb_finance_record(item,mode,start,end):
+    m={str(k).casefold():v for k,v in item.items()}
+    uid=m.get("id")
+    if not isinstance(uid,(str,int)) or isinstance(uid,bool) or not str(uid).strip():
+        raise ValueError("Kayıt kimliği eksik; mükerrer kayıt kontrolü yapılamıyor.")
+    kind=m.get("transactiontype")
+    if not isinstance(kind,str) or not kind.strip():
+        raise ValueError("Muhasebe kayıt türü doğrulanamadı.")
+    status=m.get("status")
+    required=HB_FINANCE_MODES[mode][1]
+    if required and (not isinstance(status,str) or status.casefold()!=required.casefold()):
+        raise ValueError("Muhasebe kaydının ödeme durumu sorguyla eşleşmiyor.")
+    income=hb_finance_bool(m.get("isincome"))
+    amount=m.get("amount")
+    if isinstance(amount,dict):
+        av={str(k).casefold():v for k,v in amount.items()}
+        value=hb_finance_decimal(av.get("value"))
+        currency=av.get("currencycode",av.get("currency"))
+    else:
+        value=hb_finance_decimal(amount)
+        currency=m.get("currencycode",m.get("currency"))
+    if str(currency).strip().upper() not in ("949","TRY","TL"):
+        raise ValueError("TRY dışı veya para birimi doğrulanmamış finans kaydı geldi.")
+    if income and value<0:
+        raise ValueError("Gelir kaydının tutar yönü çelişkili; toplam hesaplanmadı.")
+    signed=abs(value) if income else -abs(value)
+    key=kind.strip().casefold()
+    group=HB_FINANCE_GROUPS.get(key)
+    if group is None:
+        # User can see the original type; unfamiliar types are never discarded.
+        if "withholding" in key or "stopaj" in key:
+            group="Stopaj (tür adına göre)"
+        elif "collection" in key or "tahsilat" in key:
+            group="Tahsilat (tür adına göre)"
+        else:
+            group="Diğer / sınıflandırılmamış"
+    field=HB_FINANCE_MODES[mode][0].casefold()
+    rawdate=m.get(field)
+    if rawdate is not None and str(rawdate).strip():
+        try:
+            dt=date.fromisoformat(str(rawdate)[:10])
+        except ValueError:
+            raise ValueError("Kayıt tarihi doğrulanamadı.") from None
+        if not start<=dt<=end:
+            raise ValueError("API seçilen ay dışından kayıt döndürdü; toplam gösterilmedi.")
+    def clean(key):
+        v=m.get(key)
+        return str(v)[:240] if isinstance(v,(str,int)) and not isinstance(v,bool) else ""
+    return {"id":str(uid),"kind":kind[:120],"group":group,"status":clean("status"),
+            "amount":signed,"order":clean("ordernumber"),"package":clean("packagenumber"),"sku":clean("sku"),
+            "product":clean("productname"),"order_date":clean("orderdate"),"record_date":clean("recorddate"),
+            "due_date":clean("duedate"),"payment_date":clean("paymentdate"),"date_missing":not bool(rawdate)}
+
+
+def hb_finance_fetch(mode,start,end,progress=None,getter=None):
+    getter=getter or hb_finance_get
+    rows=[]; seen=set(); total_expected=None
+    # At most 10,000 records per request mode. Never present a truncated total.
+    for offset in range(0,10000,100):
+        payload=getter(mode,start,end,offset,100)
+        items,total=hb_finance_extract(payload)
+        if total is not None:
+            if total_expected is not None and total!=total_expected:
+                raise ValueError("Sorgu sırasında toplam kayıt sayısı değişti. Tekrar sorgula.")
+            total_expected=total
+            if total>10000:
+                raise ValueError("Ayda 10.000'den fazla kayıt var. Daha dar tarih aralığı gerekir; eksik toplam gösterilmedi.")
+        if len(items)>100:
+            raise ValueError("API sayfa limitiyle uyumsuz kayıt döndürdü.")
+        for item in items:
+            record=hb_finance_record(item,mode,start,end)
+            if record["id"] in seen:
+                raise ValueError("Tekrarlanan finans kaydı algılandı. Çift sayım önlendi.")
+            seen.add(record["id"]); rows.append(record)
+        if progress:
+            progress(len(rows),total_expected)
+        if total_expected is not None:
+            if len(rows)>total_expected:
+                raise ValueError("API liste ve toplam bilgisi çelişiyor.")
+            if len(rows)==total_expected:
+                return rows
+            if len(items)<100:
+                raise ValueError("API kayıt listesini eksik döndürdü. Toplam gösterilmedi.")
+        elif len(items)<100:
+            return rows
+    raise ValueError("Sayfalama tamamlanamadı; eksik finans toplamı gösterilmedi.")
+
+
+def hb_finance_totals(rows):
+    income=sum((r["amount"] for r in rows if r["amount"]>0),Decimal(0))
+    expense=-sum((r["amount"] for r in rows if r["amount"]<0),Decimal(0))
+    groups={}
+    types={}
+    for r in rows:
+        groups[r["group"]]=groups.get(r["group"],Decimal(0))+r["amount"]
+        k=(r["group"],r["kind"])
+        types[k]=types.get(k,Decimal(0))+r["amount"]
+    return income,expense,income-expense,groups,types
+
+
+def hb_finance_page():
+    st.subheader("Hepsiburada Aylık Finans")
+    st.caption("Salt okunur muhasebe sorgusu. Veritabanı, stok, sipariş, fiyat ve banka hesabına hiçbir işlem yapılmaz.")
+    try:
+        hb_live_config()
+    except ValueError as exc:
+        st.warning(str(exc)); return
+    today=datetime.now(timezone(timedelta(hours=3))).date()
+    a,b=st.columns(2)
+    year=a.selectbox("Yıl",list(range(today.year,max(today.year-6,2017),-1)),key="hb_fin_year")
+    months=["Ocak","Şubat","Mart","Nisan","Mayıs","Haziran","Temmuz","Ağustos","Eylül","Ekim","Kasım","Aralık"]
+    month=b.selectbox("Ay",list(range(1,13)),index=today.month-1,format_func=lambda m:months[m-1],key="hb_fin_month")
+    start=date(year,month,1)
+    if start>today:
+        st.info("Henüz başlamamış ayı seçtin.");return
+    next_month=date(year+1,1,1) if month==12 else date(year,month+1,1)
+    last=next_month-timedelta(days=1)
+    scope=(year,month)
+    # Only this session; no database or persistent financial cache.
+    state=st.session_state.get("hb_fin_report")
+    if st.button("Aylık finans kayıtlarını getir",key="hb_fin_fetch",type="primary"):
+        st.session_state.pop("hb_fin_report",None)
+        data={}; errors={}
+        progress=st.empty()
+        for mode,(_,_,label) in HB_FINANCE_MODES.items():
+            def update(count,total,label=label):
+                progress.caption(f"{label}: {count} kayıt"+(f" / {total}" if total is not None else ""))
+            try:
+                data[mode]=hb_finance_fetch(mode,start,last,update)
+            except ValueError as exc:
+                errors[mode]=str(exc)
+            except Exception:
+                errors[mode]="Muhasebe yanıtı işlenemedi. Kayıt toplamı gösterilmedi."
+        progress.empty()
+        state={"scope":scope,"data":data,"errors":errors,"time":datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M")}
+        st.session_state["hb_fin_report"]=state
+    if not state or state.get("scope")!=scope:
+        st.info("Ayı seç ve finans kayıtlarını getir. Sonuçlar birbirinden bağımsız üç tarih filtresiyle okunur.")
+        return
+    st.caption(f"Son sorgu: {state['time']} · Türkiye saati. Ödenen ve bekleyen toplamları farklı tarih türlerine dayanır; birbiriyle toplanmaz.")
+    summary=st.columns(3)
+    for box,mode,label in zip(summary,("paid","pending","records"),("HB ödenmiş net tutar","Vadesi bu ay olan bekleyen net","Ayın finans kayıt neti")):
+        if mode in state["data"]:
+            records=state["data"][mode]
+            _,_,net,_,_=hb_finance_totals(records)
+            box.metric(label,purchase_money(net))
+            box.caption(f"{len(records)} kayıt")
+        else:
+            box.metric(label,"Doğrulanamadı")
+            box.caption(state["errors"].get(mode,"Veri alınamadı."))
+    st.info("Ödenmiş, HB'nin kendi ödeme durumudur; banka hesabına fiilen geçen tutar banka ekstresiyle karşılaştırılmalıdır. Bekleyen tutar yalnız seçilen ayda vadesi olan kayıtları kapsar.")
+    show_mode=st.radio("İncelenecek hareketler",list(HB_FINANCE_MODES),format_func=lambda m:HB_FINANCE_MODES[m][2],horizontal=True,key="hb_fin_view")
+    if show_mode not in state["data"]:
+        st.warning(state["errors"].get(show_mode,"Veri alınamadı.")); return
+    records=state["data"][show_mode]
+    if not records:
+        st.info("Bu sorguda kayıt yok."); return
+    income,expense,net,groups,types=hb_finance_totals(records)
+    a,b,c=st.columns(3)
+    a.metric("Toplam gelir kayıtları",purchase_money(income))
+    b.metric("Toplam gider kayıtları",purchase_money(expense))
+    c.metric("Gelir - gider neti",purchase_money(net))
+    gdf=pd.DataFrame([{"Kalem":k,"Net (TL)":float(v)} for k,v in sorted(groups.items())])
+    st.dataframe(gdf,hide_index=True,use_container_width=True,column_config={"Net (TL)":st.column_config.NumberColumn(format="%.2f TL")})
+    if "Diğer / sınıflandırılmamış" in groups:
+        st.caption("Tanımlanmamış kayıt türleri net tutara dahil edilmiştir; aşağıda gerçek API tür adıyla görünür. Stopaj/tahsilat sınıflandırması canlı kayıtlar üzerinden teyit edilecek.")
+    if any(r["date_missing"] for r in records):
+        st.caption("Bazı kayıtlarda filtreye esas tarih ayrıca dönmedi; resmi API tarih filtresi esas alındı.")
+    with st.expander("Kesinti türlerinin ayrıntısı"):
+        st.dataframe(pd.DataFrame([{"Kalem":k[0],"API kayıt türü":k[1],"Net (TL)":float(v)} for k,v in sorted(types.items())]),hide_index=True,use_container_width=True)
+    with st.expander("Finans kayıtları"):
+        q=st.text_input("Sipariş no, paket no, ürün veya SKU ara",key="hb_fin_search").casefold().strip()
+        visible=records if not q else [r for r in records if any(q in str(r[k]).casefold() for k in ("order","package","sku","product","kind"))]
+        display=[{"Sipariş":r["order"],"Paket":r["package"],"HB SKU":r["sku"],"Ürün":r["product"],
+                  "Kayıt türü":r["kind"],"Durum":r["status"],"Kayıt tarihi":r["record_date"],"Vade":r["due_date"],"Ödeme tarihi":r["payment_date"],"Tutar (TL)":float(r["amount"])} for r in visible]
+        st.caption(f"{len(visible)} kayıt (üstteki toplamlar arama filtresinden etkilenmez).")
+        st.dataframe(pd.DataFrame(display),hide_index=True,use_container_width=True)
+        if display:
+            export=pd.DataFrame(display)
+            # Prevent formula interpretation in spreadsheet apps for remote text.
+            for col in export.select_dtypes(include=["object","string"]).columns:
+                export[col]=export[col].map(lambda x:"'"+x if isinstance(x,str) and x.lstrip().startswith(("=","+","-","@")) else x)
+            st.download_button("Bu kayıtları CSV indir",export.to_csv(index=False).encode("utf-8-sig"),
+                               f"hb_finans_{year}_{month:02d}_{show_mode}.csv","text/csv")
+    st.caption("Aylık ürün kârı henüz hesaplanmıyor. Gerçek satılan ürün miktarı, iade, barkod eşleşmesi ve satış tarihindeki alış maliyeti doğrulandıktan sonra eklenecek.")
+
+
+
 def main():
     try:
         sb = get_supabase()
@@ -6017,7 +6313,7 @@ def main():
     if "notice" in st.session_state:
         st.success(st.session_state.pop("notice"))
     page = st.radio("Menü", ["Genel Bakış", "Ürünler", "Ürün Yönetimi", "Fiyat Yönetimi", "Perakende Satış", "Kâr Hesaplama",
-                            "Stok Yönetimi", "Stok Hareketleri", "Saha Siparişleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol", "Hepsiburada Canlı", "Hepsiburada Test", "Bizim Hesap"], horizontal=True, label_visibility="collapsed")
+                            "Stok Yönetimi", "Stok Hareketleri", "Saha Siparişleri", "Mal Alımı", "Excel Aktarımı", "Depo Sayımı", "Siparişler", "Trendyol", "Hepsiburada Canlı", "HB Aylık Finans", "Hepsiburada Test", "Bizim Hesap"], horizontal=True, label_visibility="collapsed")
     actor=st.sidebar.selectbox("İşlem yapan kişi",["","zuhal","murat"],
                                format_func=lambda k:STOCK_ACTORS.get(k,"Kişi seç"),
                                key="koza_stock_actor")
@@ -6165,6 +6461,9 @@ def main():
 
     elif page == "Hepsiburada Canlı":
         hepsiburada_live_page(rows)
+
+    elif page == "HB Aylık Finans":
+        hb_finance_page()
 
     elif page == "Hepsiburada Test":
         hepsiburada_test_page()
