@@ -6133,9 +6133,11 @@ def hb_finance_record(item,mode,start,end):
         currency=m.get("currencycode",m.get("currency"))
     if str(currency).strip().upper() not in ("949","TRY","TL"):
         raise ValueError("TRY dışı veya para birimi doğrulanmamış finans kaydı geldi.")
-    if income and value<0:
-        raise ValueError("Gelir kaydının tutar yönü çelişkili; toplam hesaplanmadı.")
-    signed=abs(value) if income else -abs(value)
+    # Negatif gelir değerini pozitife çevirmek iade/ters kayıtları şişirebilir.
+    # Ham eksiyi koru; pozitif gideri eksiye çevir. Çelişen kayıtları ayrıca
+    # işaretle: canlı panel toplamıyla teyit edilmeden sonuç sadece önizlemedir.
+    sign_review=income and value<0
+    signed=value if income else -abs(value)
     key=kind.strip().casefold()
     group=HB_FINANCE_GROUPS.get(key)
     if group is None:
@@ -6159,7 +6161,8 @@ def hb_finance_record(item,mode,start,end):
         v=m.get(key)
         return str(v)[:240] if isinstance(v,(str,int)) and not isinstance(v,bool) else ""
     return {"id":str(uid),"kind":kind[:120],"group":group,"status":clean("status"),
-            "amount":signed,"order":clean("ordernumber"),"package":clean("packagenumber"),"sku":clean("sku"),
+            "amount":signed,"raw_amount":value,"is_income":income,"sign_review":sign_review,
+            "order":clean("ordernumber"),"package":clean("packagenumber"),"sku":clean("sku"),
             "product":clean("productname"),"order_date":clean("orderdate"),"record_date":clean("recorddate"),
             "due_date":clean("duedate"),"payment_date":clean("paymentdate"),"date_missing":not bool(rawdate)}
 
@@ -6255,8 +6258,9 @@ def hb_finance_page():
         if mode in state["data"]:
             records=state["data"][mode]
             _,_,net,_,_=hb_finance_totals(records)
-            box.metric(label,purchase_money(net))
-            box.caption(f"{len(records)} kayıt")
+            conflicts=sum(bool(r.get("sign_review")) for r in records)
+            box.metric(label+(" (önizleme)" if conflicts else ""),purchase_money(net))
+            box.caption(f"{len(records)} kayıt"+(f" · {conflicts} negatif gelir; panelle kontrol et" if conflicts else ""))
         else:
             box.metric(label,"Doğrulanamadı")
             box.caption(state["errors"].get(mode,"Veri alınamadı."))
@@ -6268,10 +6272,26 @@ def hb_finance_page():
     if not records:
         st.info("Bu sorguda kayıt yok."); return
     income,expense,net,groups,types=hb_finance_totals(records)
+    unusual=[r for r in records if r.get("sign_review")]
+    if unusual:
+        st.warning(f"{len(unusual)} kayıt gelir türünde olmasına rağmen negatif tutar içeriyor. Ham negatif tutarlar korunmuştur; bunların yönü panelle doğrulanana kadar net sonuç önizlemedir.")
+        with st.expander("Tutar yönü kontrolü",expanded=True):
+            st.caption("Net önizlemede negatif tutarlar eksi tutulur; pozitif giderler de düşülür. Aşağıdaki ham tutarlar HB'nin gönderdiği değerlerdir.")
+            audit={}
+            for r in records:
+                direction="Gelir" if r.get("is_income") else "Gider"
+                raw=r.get("raw_amount",r["amount"])
+                sign="Negatif" if raw<0 else "Pozitif / sıfır"
+                k=(r["kind"],direction,sign)
+                n,v,w=audit.get(k,(0,Decimal(0),Decimal(0)))
+                audit[k]=(n+1,v+raw,w+r["amount"])
+            st.dataframe(pd.DataFrame([{"API türü":k[0],"API yönü":k[1],"Tutar işareti":k[2],"Kayıt":v[0],"Ham toplam (TL)":float(v[1]),"Önizleme net etkisi (TL)":float(v[2])} for k,v in sorted(audit.items())]),hide_index=True,use_container_width=True)
+            direction_net=sum((abs(r.get("raw_amount",r["amount"])) if r.get("is_income") else -abs(r.get("raw_amount",r["amount"])) for r in records),Decimal(0))
+            st.caption("Karşılaştırma için alternatif, yalnız API gelir/gider yönünü esas alan toplam: "+purchase_money(direction_net)+". Bu alternatif otomatik olarak kullanılmaz.")
     a,b,c=st.columns(3)
     a.metric("Toplam gelir kayıtları",purchase_money(income))
     b.metric("Toplam gider kayıtları",purchase_money(expense))
-    c.metric("Gelir - gider neti",purchase_money(net))
+    c.metric("Gelir - gider neti"+(" (önizleme)" if unusual else ""),purchase_money(net))
     gdf=pd.DataFrame([{"Kalem":k,"Net (TL)":float(v)} for k,v in sorted(groups.items())])
     st.dataframe(gdf,hide_index=True,use_container_width=True,column_config={"Net (TL)":st.column_config.NumberColumn(format="%.2f TL")})
     if "Diğer / sınıflandırılmamış" in groups:
@@ -6284,7 +6304,9 @@ def hb_finance_page():
         q=st.text_input("Sipariş no, paket no, ürün veya SKU ara",key="hb_fin_search").casefold().strip()
         visible=records if not q else [r for r in records if any(q in str(r[k]).casefold() for k in ("order","package","sku","product","kind"))]
         display=[{"Sipariş":r["order"],"Paket":r["package"],"HB SKU":r["sku"],"Ürün":r["product"],
-                  "Kayıt türü":r["kind"],"Durum":r["status"],"Kayıt tarihi":r["record_date"],"Vade":r["due_date"],"Ödeme tarihi":r["payment_date"],"Tutar (TL)":float(r["amount"])} for r in visible]
+                  "Kayıt türü":r["kind"],"Durum":r["status"],"Kayıt tarihi":r["record_date"],"Vade":r["due_date"],"Ödeme tarihi":r["payment_date"],"API yönü":"Gelir" if r.get("is_income") else "Gider",
+                  "API ham tutar (TL)":float(r.get("raw_amount",r["amount"])),
+                  "Net etki (TL)":float(r["amount"])} for r in visible]
         st.caption(f"{len(visible)} kayıt (üstteki toplamlar arama filtresinden etkilenmez).")
         st.dataframe(pd.DataFrame(display),hide_index=True,use_container_width=True)
         if display:
