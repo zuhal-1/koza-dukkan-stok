@@ -4421,6 +4421,218 @@ def hb_live_records(items,kind,rows):
     return output
 
 
+def hb_live_listing_identity(item):
+    listing=hb_test_scalar(item,"listingId","id")
+    if listing is not None and str(listing).strip():
+        return ("listing",str(listing).strip())
+    hb=hb_test_scalar(item,"hepsiburadaSku","hbSku","sku")
+    seller=hb_test_scalar(item,"merchantSku","sellerSku")
+    if hb is not None and seller is not None and str(hb).strip() and str(seller).strip():
+        return ("pair",str(hb).strip(),str(seller).strip())
+    # Without reliable identifiers compare exact record fingerprints, not guessed SKU.
+    return ("fingerprint",hashlib.sha256(json.dumps(item,sort_keys=True,ensure_ascii=False).encode("utf-8")).hexdigest())
+
+
+def hb_bulk_numeric(value,integer=False):
+    if value is None or isinstance(value,bool):
+        return None
+    try:
+        d=Decimal(str(value).strip().replace(",","."))
+        if not d.is_finite() or d<0 or d>Decimal("9999999999.99") or (integer and d!=d.to_integral_value()):
+            return None
+        return int(d) if integer else d.quantize(Decimal("0.01"),rounding=ROUND_HALF_UP)
+    except (InvalidOperation,ValueError,TypeError):
+        return None
+
+
+def hb_bulk_comparison(items,rows):
+    records=hb_live_records(items,"listings",rows)
+    central={}
+    for row in rows:
+        central.setdefault(text(row.get("sku")),[]).append(row)
+    for r in records:
+        matches=central.get(text(r.get("İç SKU")),[])
+        row=matches[0] if len(matches)==1 else None
+        r["Merkez ürün adı"]=row.get("name") if row else None
+        r["Merkez HB fiyatı (TL)"]=row.get("hepsiburada") if row else None
+        r["Stok farkı (HB - merkez)"]=None
+        r["Fiyat farkı (HB - merkez TL)"]=None
+        if row and r["Merkez eşleşme"]=="Barkod eşleşti":
+            hb_stock=hb_bulk_numeric(r.get("HB stoku"),True)
+            center_stock=hb_bulk_numeric(row.get("stock"),True)
+            if hb_stock is not None and center_stock is not None:
+                r["Stok farkı (HB - merkez)"]=hb_stock-center_stock
+            hb_price=hb_bulk_numeric(r.get("HB fiyatı (TL)"))
+            center_price=hb_bulk_numeric(row.get("hepsiburada"))
+            if hb_price is not None and center_price is not None:
+                r["Fiyat farkı (HB - merkez TL)"]=float(hb_price-center_price)
+    return records
+
+
+def hb_live_fetch_all_listings(rows,progress=None):
+    """Manual paginated GET. A partial scan is explicitly flagged and never returned as complete."""
+    import time
+    limit=50
+    max_pages=200
+    seen=set()
+    records=[]
+    offset=0
+    expected=None
+    total_consistent=True
+    finished=False
+    reason=None
+    pages=0
+    started=time.monotonic()
+    for page in range(max_pages):
+        if page and time.monotonic()-started>240:
+            reason="Tarama zaman sınırına ulaştı; sonuçlar kısmi."
+            break
+        try:
+            items,total=hb_live_extract(hb_live_get("listings",offset,limit),"listings")
+        except ValueError as exc:
+            reason=str(exc)
+            break
+        except Exception:
+            reason="Sayfa okunamadı; sonuçlar kısmi."
+            break
+        pages+=1
+        if total is not None:
+            if expected is None:
+                expected=total
+            elif expected!=total:
+                total_consistent=False
+        if len(items)>limit:
+            reason="API istenen sayfa boyutunu aştı; eksiksiz tarama doğrulanamadı."
+            break
+        if not items:
+            if expected is not None and offset!=expected:
+                reason="API boş sayfa döndürdü ancak bildirilen toplamla alınan kayıt sayısı eşleşmedi."
+            else:
+                finished=True
+            break
+        fresh=[]
+        repeated=False
+        for item in items:
+            ident=hb_live_listing_identity(item)
+            if ident in seen:
+                repeated=True
+                continue
+            seen.add(ident)
+            fresh.append(item)
+        try:
+            records.extend(hb_bulk_comparison(fresh,rows))
+        except Exception:
+            reason="Ürün karşılaştırması tamamlanamadı; sonuçlar kısmi."
+            break
+        offset+=len(items)
+        if progress:
+            progress(len(records),expected,pages)
+        if repeated:
+            reason="Sayfalar arasında/yinelenen kayıt bulundu; envanter değişmiş olabilir. Tam liste doğrulanamadı."
+            break
+        if not total_consistent:
+            reason="Tarama sırasında API toplam kayıt sayısı değişti. Tam liste doğrulanamadı."
+            break
+        if expected is not None:
+            if offset>expected:
+                reason="API toplam kayıt sayısıyla dönen kayıt sayısı tutarsız."
+                break
+            if offset==expected:
+                finished=True
+                break
+        elif len(items)<limit:
+            finished=True
+            break
+        if page+1<max_pages:
+            time.sleep(0.75)
+    if not finished and reason is None:
+        reason="Tek taramada en fazla 200 sayfa / 10.000 kayıt okunur; sonuçlar kısmi."
+    if finished and expected is not None and len(records)!=expected:
+        finished=False
+        reason="Alınan benzersiz kayıt sayısı API toplamıyla eşleşmedi."
+    return {"records":records,"total":expected,"complete":finished,"reason":reason,"pages":pages,
+            "fetched_at":datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M:%S")}
+
+
+def hb_bulk_excel(report):
+    out=io.BytesIO()
+    source=pd.DataFrame(report["records"])
+    info=pd.DataFrame([
+        {"Bilgi":"Tarama durumu","Değer":"Tam" if report["complete"] else "Kısmi - "+str(report["reason"] or "")},
+        {"Bilgi":"API toplam kayıt","Değer":report["total"] if report["total"] is not None else "Belirtilmedi"},
+        {"Bilgi":"Okunan kayıt","Değer":len(report["records"])},
+        {"Bilgi":"Türkiye saati","Değer":report["fetched_at"]},
+        {"Bilgi":"Not","Değer":"Salt okunur karşılaştırma. SKU adayları doğrulanmadı; stok veya fiyat değiştirilmedi."},
+    ])
+    with pd.ExcelWriter(out,engine="openpyxl") as writer:
+        source.to_excel(writer,sheet_name="HB_Karsilastirma",index=False)
+        info.to_excel(writer,sheet_name="Tarama_Bilgisi",index=False)
+        for ws in writer.sheets.values():
+            ws.freeze_panes="A2"
+            ws.auto_filter.ref=ws.dimensions
+            for column in ws.columns:
+                for cell in column:
+                    if isinstance(cell.value,str) and cell.data_type=="f":
+                        cell.data_type="s"
+                ws.column_dimensions[column[0].column_letter].width=min(45,max(14,max(len(str(c.value or "")) for c in column)+2))
+    return out.getvalue()
+
+
+def hb_live_bulk_panel(rows):
+    st.markdown("### Tüm Hepsiburada envanteri")
+    st.caption("Aktif ve pasif listelemeler, API'nin döndürdüğü kapsamda sayfa sayfa okunur. Ürünler merkez depoya eklenmez, stok veya fiyat değişmez.")
+    result_key="hb_live_bulk_report"
+    if st.button("Tüm ürünleri getir ve karşılaştır",type="primary",key="hb_live_bulk_run"):
+        st.session_state.pop(result_key,None)
+        progress_bar=st.progress(0,text="Hepsiburada envanteri okunuyor...")
+        def update_progress(count,total,pages):
+            pct=min(0.99,count/total) if total and total>0 else min(0.95,pages/200)
+            progress_bar.progress(pct,text=f"{count} kayıt okundu"+(f" / {total}" if total is not None else "")+f" · {pages} sayfa")
+        try:
+            st.session_state[result_key]=hb_live_fetch_all_listings(rows,update_progress)
+        except Exception:
+            st.error("Envanter taraması tamamlanamadı. Merkez kayıtlar değiştirilmedi.")
+        finally:
+            progress_bar.empty()
+    saved=st.session_state.get(result_key)
+    if saved is None:
+        return
+    records=saved["records"]
+    if saved["complete"]:
+        st.success("API listelemesinin tamamı okundu." if saved["total"] is not None else "Son sayfaya ulaşıldı; API toplam kayıt sayısı bildirmedi.")
+    else:
+        st.warning("Kısmi tarama — "+str(saved["reason"] or "Tam liste doğrulanamadı.")+" Yeniden sorgulamadan bu sonucu eksiksiz kabul etme.")
+    a,b,c,d=st.columns(4)
+    a.metric("Okunan listeleme",len(records))
+    b.metric("API toplam kayıt",saved["total"] if saved["total"] is not None else "Belirtilmedi")
+    matched=sum(r["Merkez eşleşme"]=="Barkod eşleşti" for r in records)
+    candidates=sum(r["Merkez eşleşme"]=="Satıcı SKU ile aday (doğrulanmalı)" for r in records)
+    c.metric("Barkod eşleşmesi",matched)
+    d.metric("SKU adayı",candidates)
+    st.caption(f"Diğer/eşleşmeyen: {len(records)-matched-candidates} · {saved['pages']} sayfa · {saved['fetched_at']} (Türkiye saati).")
+    if not records:
+        return
+    st.caption("Farklar yalnız birebir barkod eşleşmelerinde hesaplanır; pozitif fark Hepsiburada'da daha yüksek değer anlamına gelir. SKU adaylarında önce ürün ve paket adedini doğrula.")
+    st.download_button("Tüm karşılaştırmayı Excel indir",data=hb_bulk_excel(saved),
+                       file_name="hepsiburada_karsilastirma"+("_kismi" if not saved["complete"] else "")+".xlsx",
+                       mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",key="hb_live_bulk_excel")
+    mode=st.selectbox("Göster",["Tümü","Barkod eşleşenler","SKU adayları","Diğer / eşleşmeyenler","Stok farkı olanlar","Fiyat farkı olanlar"],key="hb_live_bulk_filter")
+    query=st.text_input("Ürün adı, barkod veya SKU ara",key="hb_live_bulk_search").strip().casefold()
+    visible=[]
+    for r in records:
+        category=r["Merkez eşleşme"]
+        if mode=="Barkod eşleşenler" and category!="Barkod eşleşti":continue
+        if mode=="SKU adayları" and category!="Satıcı SKU ile aday (doğrulanmalı)":continue
+        if mode=="Diğer / eşleşmeyenler" and category in ("Barkod eşleşti","Satıcı SKU ile aday (doğrulanmalı)"):continue
+        if mode=="Stok farkı olanlar" and r["Stok farkı (HB - merkez)"] in (None,0):continue
+        if mode=="Fiyat farkı olanlar" and r["Fiyat farkı (HB - merkez TL)"] in (None,0):continue
+        if query and not any(query in text(r.get(k)).casefold() for k in ("HB SKU","Satıcı SKU","Barkod","Ürün adı","Merkez ürün adı","İç SKU")):continue
+        visible.append(r)
+    st.caption(f"Gösterilen: {len(visible)} kayıt")
+    st.dataframe(pd.DataFrame(visible),hide_index=True,use_container_width=True)
+    st.caption("Bu rapor anlık bir senkronizasyon değildir: sayfalar sırayla okunur. Hiçbir ürün, eşleme, stok veya fiyat kaydedilmez.")
+
+
 def hepsiburada_live_page(rows):
     st.subheader("Hepsiburada Canlı")
     st.info("CANLI MAĞAZA — sadece okuma. Stok, fiyat, sipariş, paketleme, fatura ve merkez veritabanı değiştirilmez.")
@@ -4430,7 +4642,10 @@ def hepsiburada_live_page(rows):
         st.warning(str(exc))
         return
     st.caption("Canlı bağlantı bilgileri tanımlı. Entegratör yetkisi yalnız sorguyla doğrulanır; anahtarlar gösterilmez.")
-    mode=st.radio("İşlem",["Canlı envanteri listele","Paketlenecek siparişleri listele"],horizontal=True,key="hb_live_mode")
+    mode=st.radio("İşlem",["Canlı envanteri listele","Tüm ürünleri listele","Paketlenecek siparişleri listele"],horizontal=True,key="hb_live_mode")
+    if mode=="Tüm ürünleri listele":
+        hb_live_bulk_panel(rows)
+        return
     kind="listings" if mode=="Canlı envanteri listele" else "orders"
     a,b=st.columns(2)
     offset=a.number_input("Atlanacak kayıt sayısı",min_value=0,max_value=100000,value=0,step=20,key="hb_live_offset_"+kind)
