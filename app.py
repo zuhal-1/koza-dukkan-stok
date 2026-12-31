@@ -6008,6 +6008,7 @@ HB_FINANCE_MODES={
     "paid":("PaymentDate","Paid","HB tarafından ödenmiş (ödeme tarihi)"),
     "pending":("DueDate","WillBePaid","Bekleyen hakediş (vade tarihi)"),
     "records":("RecordDate",None,"Ayın gelir/gider kayıtları (kayıt tarihi)"),
+    "sales":("OrderDate",None,"Satış ayı (sipariş tarihi)"),
 }
 HB_FINANCE_GROUPS={
     "payment":"Satış tutarı",
@@ -6231,6 +6232,203 @@ def hb_finance_transfers(rows):
     return items,payout
 
 
+# Order-month and due-date views are separate from payment-date accounting.
+def hb_finance_week_end(d):
+    # The merchant's provided payment calendar uses Wednesday–Tuesday periods.
+    return d+timedelta(days=(1-d.weekday())%7)
+
+
+def hb_finance_date_value(v):
+    try:
+        d=date.fromisoformat(str(v)[:10])
+        return d if d.year>=2000 else None
+    except (ValueError,TypeError):
+        return None
+
+
+def hb_finance_month_ranges(start,end):
+    current=start
+    while current<=end:
+        following=date(current.year+1,1,1) if current.month==12 else date(current.year,current.month+1,1)
+        last=min(end,following-timedelta(days=1))
+        yield current,last
+        current=last+timedelta(days=1)
+
+
+def hb_finance_fetch_window(mode,start,end,progress=None,getter=None):
+    rows=[]; seen=set()
+    for first,last in hb_finance_month_ranges(start,end):
+        def update(count,total,base=len(rows)):
+            if progress:
+                progress(base+count,first,last)
+        part=hb_finance_fetch(mode,first,last,update,getter=getter)
+        for r in part:
+            if r["id"] in seen:
+                raise ValueError("Farklı tarih aralıklarında aynı finans kaydı geldi. Çift sayım önlendi; toplam gösterilmedi.")
+            seen.add(r["id"]);rows.append(r)
+    return rows
+
+
+def hb_finance_due_groups(rows,weekly=False):
+    result={}
+    unassigned=Decimal(0);count_unknown=0
+    for r in rows:
+        if r.get("is_transfer"):
+            continue
+        due=hb_finance_date_value(r.get("due_date"))
+        if due is None:
+            unassigned+=r["amount"];count_unknown+=1;continue
+        key=hb_finance_week_end(due) if weekly else due
+        count,amount=result.get(key,(0,Decimal(0)))
+        result[key]=(count+1,amount+r["amount"])
+    return result,unassigned,count_unknown
+
+
+def hb_finance_order_scope(rows):
+    linked=[];unlinked=[]
+    for r in rows:
+        if r.get("is_transfer"):
+            continue
+        (linked if r.get("order") else unlinked).append(r)
+    return linked,unlinked
+
+
+def hb_finance_sales_page():
+    st.markdown("#### Satış ayı net hakedişi")
+    st.caption("Siparişin verildiği ay esas alınır; ödeme sonraki ayda yapılmış olsa da satış bu ayda kalır.")
+    today=datetime.now(timezone(timedelta(hours=3))).date()
+    a,b=st.columns(2)
+    year=a.selectbox("Satış yılı",list(range(today.year,max(today.year-6,2017),-1)),key="hb_sales_year")
+    months=["Ocak","Şubat","Mart","Nisan","Mayıs","Haziran","Temmuz","Ağustos","Eylül","Ekim","Kasım","Aralık"]
+    month=b.selectbox("Satış ayı",list(range(1,13)),index=today.month-1,format_func=lambda m:months[m-1],key="hb_sales_month")
+    start=date(year,month,1)
+    if start>today:
+        st.info("Bu satış ayı henüz başlamadı.");return
+    next_month=date(year+1,1,1) if month==12 else date(year,month+1,1)
+    last=next_month-timedelta(days=1)
+    scope=(year,month)
+    state=st.session_state.get("hb_sales_report_v1")
+    if st.button("Satış ayının kayıtlarını getir",key="hb_sales_fetch",type="primary"):
+        st.session_state.pop("hb_sales_report_v1",None);state=None
+        progress=st.empty()
+        try:
+            rows=hb_finance_fetch("sales",start,last,lambda count,total:progress.caption(f"{count} finans kaydı alındı"+(f" / {total}" if total is not None else "")))
+            state={"scope":scope,"rows":rows,"time":datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M")}
+            st.session_state["hb_sales_report_v1"]=state
+        except ValueError as exc:
+            st.error(str(exc))
+        except Exception:
+            st.error("Satış ayı finans sorgusu tamamlanamadı. Eksik toplam gösterilmedi.")
+        finally:
+            progress.empty()
+    if not state or state.get("scope")!=scope:
+        st.info("Ayı seçip sipariş tarihine bağlı finans kayıtlarını getir.");return
+    st.caption(f"Son sorgu: {state['time']} · Türkiye saati")
+    linked,unlinked=hb_finance_order_scope(state["rows"])
+    if not linked:
+        st.info("Bu ay için sipariş numarasıyla ilişkilendirilebilen finans kaydı bulunamadı.")
+        if unlinked:
+            st.caption(f"{len(unlinked)} siparişe bağlanamayan kayıt ayrı tutuldu; satış netine dahil edilmedi.")
+        return
+    income,expense,net,groups,types=hb_finance_totals(linked)
+    unusual=[r for r in linked if r.get("sign_review")]
+    a,b=st.columns(2)
+    a.metric("Satış ve diğer gelirler",purchase_money(income))
+    b.metric("HB kesintileri",purchase_money(expense))
+    st.metric("HB masrafları sonrası net hakediş"+(" (önizleme)" if unusual else ""),purchase_money(net))
+    st.caption(f"{len({r['order'] for r in linked})} sipariş. Ürün alış maliyeti, vergiler ve HB dışındaki giderler henüz düşülmedi.")
+    if unusual:
+        st.warning("Bazı satış/kesinti hareketlerinde alışılmadık tutar işareti var. Neti panelle karşılaştır.")
+    if unlinked:
+        _,_,unlinked_net,_,_=hb_finance_totals(unlinked)
+        st.warning(f"{len(unlinked)} sipariş numarasına bağlanamayan kaydın neti {purchase_money(unlinked_net)}. Bir satış ayına güvenle atanamadığından yukarıdaki nete dahil edilmedi.")
+    with st.expander("Satış ve kesinti ayrıntıları"):
+        gdf=pd.DataFrame([{"Kalem":k,"Net (TL)":float(v)} for k,v in sorted(groups.items())])
+        if not gdf.empty:
+            st.dataframe(gdf,hide_index=True,use_container_width=True,column_config={"Net (TL)":st.column_config.NumberColumn(format="%.2f TL")})
+    paid=[r for r in linked if r["status"].casefold()=="paid"]
+    pending=[r for r in linked if r["status"].casefold()=="willbepaid"]
+    other=[r for r in linked if r["status"].casefold() not in ("paid","willbepaid")]
+    st.markdown("#### Bu ayın siparişlerinin ödeme durumu")
+    a,b=st.columns(2)
+    a.metric("Ödenmiş kayıt neti",purchase_money(hb_finance_totals(paid)[2]))
+    b.metric("Ödeme bekleyen net",purchase_money(hb_finance_totals(pending)[2]))
+    if other:
+        st.caption("Diğer ödeme durumları neti: "+purchase_money(hb_finance_totals(other)[2]))
+    st.caption("Bu satış ayına ait kayıtların durumudur; banka ödemesi değildir. Mağaza vadesi: 24 iş günü (bildirdiğin süre).")
+    due,unassigned,missing=hb_finance_due_groups(pending)
+    if due:
+        st.markdown("#### Bu ayın satışlarından kalan vadeler")
+        st.dataframe(pd.DataFrame([{"HB vade tarihi":d.strftime("%d.%m.%Y"),"Tahmini ödeme günü":hb_finance_week_end(d).strftime("%d.%m.%Y"),"Bekleyen net (TL)":float(v[1])} for d,v in sorted(due.items())]),hide_index=True,use_container_width=True)
+        st.caption("Vade tarihi HB kaydıdır. Salı günü, gönderdiğin HB ödeme takviminin Çarşamba–Salı aralıklarına göre tahmini gruplamadır; kesin transfer günü değildir.")
+    if missing:
+        st.warning(f"{missing} bekleyen kaydın vade tarihi dönmedi; bunların neti {purchase_money(unassigned)}. Ödeme tarihi tahmin edilmedi.")
+    if any(r.get("date_missing") for r in linked):
+        st.caption("Bazı satırların sipariş tarihi alanı boş; API'nin sipariş tarihi filtresi ve sipariş numarası esas alındı.")
+    with st.expander("Sipariş bazında hakediş"):
+        per_order={}
+        for r in linked:
+            per_order.setdefault(r["order"],[]).append(r)
+        display=[]
+        for order,items in per_order.items():
+            inc,exp,n,_,_=hb_finance_totals(items)
+            due_days=sorted({d for d in (hb_finance_date_value(r.get("due_date")) for r in items if r["status"].casefold()=="willbepaid") if d})
+            display.append({"Sipariş":order,"Sipariş tarihi":next((r["order_date"][:10] for r in items if r["order_date"]),""),"Gelir (TL)":float(inc),"Kesinti (TL)":float(exp),"HB neti (TL)":float(n),"Bekleyen vade":", ".join(d.strftime("%d.%m.%Y") for d in due_days)})
+        st.dataframe(pd.DataFrame(display),hide_index=True,use_container_width=True)
+    st.info("Muhasebe kayıtları teslimattan sonra oluşur. Henüz teslim edilmemiş, kayda geçmemiş veya siparişe bağlanamayan masraflar bu satış netinde olmayabilir; açık ay daha sonra değişebilir.")
+
+
+def hb_finance_future_page():
+    st.markdown("#### Gelecek tahmini ödemeler")
+    st.caption("HB'de henüz ödenmedi durumundaki finans kayıtları gerçek vade tarihine göre haftalık gruplanır.")
+    today=datetime.now(timezone(timedelta(hours=3))).date()
+    weeks=st.selectbox("İzlenecek hafta sayısı",[5,8,12],index=0,key="hb_future_weeks")
+    first_pay=hb_finance_week_end(today)
+    start=first_pay-timedelta(days=6)
+    end=first_pay+timedelta(weeks=weeks-1)
+    scope=(start,end)
+    st.caption(f"Vade aralığı: {start:%d.%m.%Y} – {end:%d.%m.%Y}. Mağaza vadesi bilgisi: 24 iş günü (kullanıcı beyanı); ödeme tahminine HB kayıtlarındaki tarih esas alınır.")
+    state=st.session_state.get("hb_future_report_v1")
+    if st.button("Gelecek ödemeleri getir",key="hb_future_fetch",type="primary"):
+        st.session_state.pop("hb_future_report_v1",None);state=None
+        progress=st.empty()
+        try:
+            rows=hb_finance_fetch_window("pending",start,end,lambda count,a,b:progress.caption(f"{count} kayıt · {a:%d.%m} – {b:%d.%m}"))
+            state={"scope":scope,"rows":rows,"time":datetime.now(timezone(timedelta(hours=3))).strftime("%d.%m.%Y %H:%M")}
+            st.session_state["hb_future_report_v1"]=state
+        except ValueError as exc:
+            st.error(str(exc))
+        except Exception:
+            st.error("Gelecek ödeme sorgusu tamamlanamadı. Eksik toplam gösterilmedi.")
+        finally:
+            progress.empty()
+    if not state or state.get("scope")!=scope:
+        st.info("Gelecek ödemeleri getir butonuna bas.");return
+    rows=state["rows"]
+    dated,missing_net,missing=hb_finance_due_groups(rows,weekly=True)
+    unusual=[r for r in rows if r.get("sign_review")]
+    extras=[r for r in rows if r.get("is_transfer")]
+    total=sum((a for _,a in dated.values()),Decimal(0))
+    st.caption(f"Son sorgu: {state['time']} · Türkiye saati")
+    st.metric("Tarihi belli toplam tahmini alacak"+(" (önizleme)" if unusual else ""),purchase_money(total))
+    weekdays=[]
+    for i in range(weeks):
+        pay=first_pay+timedelta(weeks=i)
+        n,amount=dated.get(pay,(0,Decimal(0)))
+        weekdays.append({"Tahmini ödeme günü":pay.strftime("%d.%m.%Y")+" Salı","Hakediş dönemi":(pay-timedelta(days=6)).strftime("%d.%m.%Y")+" – "+pay.strftime("%d.%m.%Y"),"Tahmini tutar (TL)":float(amount)})
+    st.dataframe(pd.DataFrame(weekdays),hide_index=True,use_container_width=True,column_config={"Tahmini tutar (TL)":st.column_config.NumberColumn(format="%.2f TL")})
+    if missing:
+        st.warning(f"{missing} kaydın gerçek vade tarihi eksik. Bu kayıtların {purchase_money(missing_net)} neti haftalara paylaştırılmadı.")
+    if extras:
+        st.caption(f"{len(extras)} toplu ödeme satırı tekrar alacak sayılmadı.")
+    if unusual:
+        st.warning("Alışılmadık işaretli kayıtlar var; tutarları HB ödeme takvimiyle doğrula.")
+    st.caption("Salı tarihleri gönderdiğin HB ödeme ekranındaki haftalık dönem mantığıyla tahmin edilmiştir. Tatil, iade, teslim edilmeyen siparişler, yeni kesintiler, önceki dönemden devreden bakiyeler ve HB ödeme kuralları nedeniyle banka ödeme tutarı veya günü değişebilir. Bu ekran kesin ödeme garantisi değildir.")
+    with st.expander("Vade tarihine göre ayrı kayıtlar"):
+        direct,_,_=hb_finance_due_groups(rows)
+        st.dataframe(pd.DataFrame([{"HB vadesi":d.strftime("%d.%m.%Y"),"Kayıt":v[0],"Net (TL)":float(v[1])} for d,v in sorted(direct.items())]),hide_index=True,use_container_width=True)
+
+
 def hb_finance_page():
     st.subheader("Hepsiburada Aylık Finans")
     st.caption("Salt okunur muhasebe sorgusu. Veritabanı, stok, sipariş, fiyat ve banka hesabına hiçbir işlem yapılmaz.")
@@ -6238,6 +6436,11 @@ def hb_finance_page():
         hb_live_config()
     except ValueError as exc:
         st.warning(str(exc)); return
+    section=st.radio("Finans görünümü",["Aylık finans özeti","Satış ayı kazancı ve vade","Gelecek ödemeler"],horizontal=True,key="hb_fin_section")
+    if section=="Satış ayı kazancı ve vade":
+        hb_finance_sales_page();return
+    if section=="Gelecek ödemeler":
+        hb_finance_future_page();return
     today=datetime.now(timezone(timedelta(hours=3))).date()
     a,b=st.columns(2)
     year=a.selectbox("Yıl",list(range(today.year,max(today.year-6,2017),-1)),key="hb_fin_year")
@@ -6255,7 +6458,8 @@ def hb_finance_page():
         st.session_state.pop("hb_fin_report_v2",None)
         data={}; errors={}
         progress=st.empty()
-        for mode,(_,_,label) in HB_FINANCE_MODES.items():
+        for mode in ("paid","pending","records"):
+            _,_,label=HB_FINANCE_MODES[mode]
             def update(count,total,label=label):
                 progress.caption(f"{label}: {count} kayıt"+(f" / {total}" if total is not None else ""))
             try:
@@ -6295,7 +6499,7 @@ def hb_finance_page():
             box.metric(label,"Doğrulanamadı")
             box.caption(state["errors"].get(mode,"Veri alınamadı."))
     st.info("Toplu ödeme tutarı HB'nin TotalPayment kayıtlarından gelir. Bankaya fiilen geçiş banka ekstresiyle doğrulanır. Bekleyen net yalnız seçilen ayda vadesi olan kayıtları kapsar. Satış/kesinti neti, kayıt tarihine göre hesaplanır; bu üç rakam toplanmaz.")
-    show_mode=st.radio("İncelenecek hareketler",list(HB_FINANCE_MODES),format_func=lambda m:HB_FINANCE_MODES[m][2],horizontal=True,key="hb_fin_view")
+    show_mode=st.radio("İncelenecek hareketler",["paid","pending","records"],format_func=lambda m:HB_FINANCE_MODES[m][2],horizontal=True,key="hb_fin_view")
     if show_mode not in state["data"]:
         st.warning(state["errors"].get(show_mode,"Veri alınamadı.")); return
     records=state["data"][show_mode]
